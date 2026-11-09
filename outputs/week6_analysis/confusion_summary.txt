@@ -1,0 +1,97 @@
+========================================================================================
+BÁO CÁO PHÂN TÍCH LỖI VÀ MA TRẬN NHẦM LẪN (TUẦN 6 - ERROR ANALYSIS)
+========================================================================================
+- Tập dữ liệu đánh giá        : val (101 ảnh)
+- Chế độ phân đoạn            : 3_classes (3 lớp)
+- Kích thước ảnh đánh giá     : 360 x 480 (H x W)
+- Đã tải trọng số đã huấn luyện: Có
+- Epoch của Checkpoint tốt nhất: 20
+- Tổng số pixel hợp lệ        : 17,155,529 pixels
+- Tổng số pixel Void (đã bỏ)  : 297,271 pixels (ignore_index = 255)
+
+----------------------------------------------------------------------------------------
+1. TỔNG HỢP ĐỘ ĐO ĐÁNH GIÁ (BỎ QUA PIXEL VOID = 255)
+----------------------------------------------------------------------------------------
+- Pixel Accuracy (Toàn tập)   : 96.75% (Trung bình theo ảnh: 96.75%)
+- Mean IoU (Toàn tập)         : 80.92% (Trung bình theo ảnh: 81.13%)
+- Road IoU (Mặt đường)        : 89.48% (Trung bình theo ảnh: 89.40%)
+- Lane IoU (Vạch kẻ đường)    : 56.29% (Trung bình theo ảnh: 56.98%)
+
+----------------------------------------------------------------------------------------
+2. BẢNG ĐỘ ĐO CHI TIẾT CHO TỪNG LỚP (PRECISION / RECALL / F1-SCORE / IoU)
+----------------------------------------------------------------------------------------
+Lớp (Class)                |    GT Pixels |  Precision |     Recall |   F1-Score |        IoU
+---------------------------------------------------------------------------------------------
+Background (Nền)           |   12,102,353 |     99.34% |     97.60% |     98.46% |     96.98%
+Road (Mặt đường)           |    4,710,617 |     93.25% |     95.68% |     94.45% |     89.48%
+Lane (Vạch kẻ đường)       |      342,559 |     64.64% |     81.34% |     72.03% |     56.29%
+
+----------------------------------------------------------------------------------------
+3. MA TRẬN NHẦM LẪN TUYỆT ĐỐI (CONFUSION MATRIX - ĐƠN VỊ: SỐ PIXEL)
+   (Hàng: Nhãn thực tế Ground Truth | Cột: Nhãn dự đoán Prediction)
+----------------------------------------------------------------------------------------
+Nhãn thực tế (GT)          | Pred: Lớp 0    | Pred: Lớp 1    | Pred: Lớp 2   
+--------------------------------------------------------------------------------
+Background (Nền)           |     11,812,481 |        265,803 |         24,069
+Road (Mặt đường)           |         74,991 |      4,507,268 |        128,358
+Lane (Vạch kẻ đường)       |          3,446 |         60,482 |        278,631
+
+----------------------------------------------------------------------------------------
+4. TỶ LỆ NHẦM LẪN GIỮA CÁC LỚP (CHUẨN HÓA THEO HÀNG - % TRÊN TỔNG PIXEL THỰC TẾ MỖI LỚP)
+----------------------------------------------------------------------------------------
+Nhãn thực tế (GT)          | Pred: Lớp 0    | Pred: Lớp 1    | Pred: Lớp 2   
+--------------------------------------------------------------------------------
+Background (Nền)           |         97.60% |          2.20% |          0.20%
+Road (Mặt đường)           |          1.59% |         95.68% |          2.72%
+Lane (Vạch kẻ đường)       |          1.01% |         17.66% |         81.34%
+
+----------------------------------------------------------------------------------------
+5. PHÂN TÍCH CHI TIẾT TỶ LỆ NHẦM LẪN TRỌNG TÂM CHO BÁO CÁO
+----------------------------------------------------------------------------------------
+- Lớp Vạch kẻ đường (Lane - Lớp 2):
+  + Tỷ lệ đoán ĐÚNG vạch kẻ đường (True Positive Rate / Recall) : 81.34% (278,631 pixels)
+  + Bị nhầm thành Mặt đường (Lane -> Road, False Negative)      : 17.66% (60,482 pixels)
+  + Bị nhầm thành Background (Lane -> Background, False Negative): 1.01% (3,446 pixels)
+- Lớp Mặt đường (Road - Lớp 1):
+  + Tỷ lệ đoán ĐÚNG mặt đường (True Positive Rate / Recall)     : 95.68% (4,507,268 pixels)
+  + Bị nhầm thành Vạch kẻ đường (Road -> Lane, False Positive)  : 2.72% (128,358 pixels)
+  + Bị nhầm thành Background (Road -> Background, False Negative): 1.59% (74,991 pixels)
+- Lớp Nền (Background - Lớp 0):
+  + Tỷ lệ đoán ĐÚNG nền (True Negative)                         : 97.60% (11,812,481 pixels)
+  + Bị nhầm thành Mặt đường (Background -> Road)                : 2.20% (265,803 pixels)
+  + Bị nhầm thành Vạch kẻ đường (Background -> Lane)            : 0.20% (24,069 pixels)
+
+----------------------------------------------------------------------------------------
+6. TOP 5 ẢNH DỰ ĐOÁN TỐT NHẤT (ĐIỂM MẠNH CỦA MÔ HÌNH - SẮP XẾP THEO LANE IoU GIẢM DẦN)
+----------------------------------------------------------------------------------------
+  #1. 0016E5_07979.png          | Lane IoU:  74.59% | Road IoU:  95.09% | Mean IoU:  89.44% | Pixel Acc:  98.50% | File: top_best_rank1_0016E5_07979.png
+  #2. 0016E5_07987.png          | Lane IoU:  73.56% | Road IoU:  94.24% | Mean IoU:  88.75% | Pixel Acc:  98.30% | File: top_best_rank2_0016E5_07987.png
+  #3. 0016E5_07981.png          | Lane IoU:  73.16% | Road IoU:  92.72% | Mean IoU:  87.87% | Pixel Acc:  97.78% | File: top_best_rank3_0016E5_07981.png
+  #4. 0016E5_07975.png          | Lane IoU:  72.74% | Road IoU:  92.62% | Mean IoU:  87.73% | Pixel Acc:  97.83% | File: top_best_rank4_0016E5_07975.png
+  #5. 0016E5_07977.png          | Lane IoU:  72.48% | Road IoU:  92.55% | Mean IoU:  87.57% | Pixel Acc:  97.75% | File: top_best_rank5_0016E5_07977.png
+
+----------------------------------------------------------------------------------------
+7. TOP 5 ẢNH DỰ ĐOÁN TỆ NHẤT (HẠN CHẾ CỦA MÔ HÌNH - SẮP XẾP THEO LANE IoU TĂNG DẦN)
+----------------------------------------------------------------------------------------
+  #1. 0016E5_08123.png          | Lane IoU:  36.81% | Road IoU:  87.90% | Mean IoU:  73.44% | Pixel Acc:  95.56% | File: top_worst_rank1_0016E5_08123.png
+  #2. 0016E5_08125.png          | Lane IoU:  41.43% | Road IoU:  89.64% | Mean IoU:  75.86% | Pixel Acc:  96.25% | File: top_worst_rank2_0016E5_08125.png
+  #3. 0016E5_08105.png          | Lane IoU:  41.49% | Road IoU:  87.58% | Mean IoU:  75.40% | Pixel Acc:  96.03% | File: top_worst_rank3_0016E5_08105.png
+  #4. 0016E5_08117.png          | Lane IoU:  42.15% | Road IoU:  87.27% | Mean IoU:  74.94% | Pixel Acc:  95.57% | File: top_worst_rank4_0016E5_08117.png
+  #5. 0016E5_08119.png          | Lane IoU:  42.26% | Road IoU:  87.51% | Mean IoU:  75.09% | Pixel Acc:  95.62% | File: top_worst_rank5_0016E5_08119.png
+
+----------------------------------------------------------------------------------------
+8. NHẬN XÉT ĐIỂM MẠNH VÀ HẠN CHẾ (GỢI Ý ĐƯA VÀO BÁO CÁO TUẦN 6)
+----------------------------------------------------------------------------------------
+[Điểm mạnh]:
+  1. Kiến trúc U-Net kết hợp các kết nối tắt (Skip Connections) giúp bảo toàn tốt ranh giới
+     hình học của mặt đường lớn và các vạch kẻ đường rõ nét ở vùng gần camera.
+  2. Hàm mất mát CrossEntropyLoss có trọng số lớp [1.0, 1.5, 5.0] và cơ chế bỏ qua nhãn Void (255)
+     giúp mô hình khắc phục đáng kể hiện tượng mất cân bằng dữ liệu đối với lớp Vạch kẻ đường.
+[Hạn chế & Nguyên nhân dự đoán sai]:
+  1. Nhầm lẫn giữa Vạch kẻ đường (Lane) và Mặt đường (Road): Xảy ra chủ yếu ở vùng xa tiêu cự
+     (vạch kẻ đường thu nhỏ chỉ còn vài pixel), vạch sơn bị mờ/đứt đoạn hoặc bị bóng râm che khuất.
+  2. Báo động giả (False Positive) trên vạch kẻ đường: Một số chi tiết có độ tương phản cao trên
+     mặt đường hoặc vỉa hè (vệt nắng phản chiếu, mép bó vỉa, ký hiệu chữ trên đường) dễ bị nhầm là vạch kẻ.
+  3. Nhầm lẫn biên Mặt đường và Background: Xảy ra tại vùng ranh giới vỉa hè (Sidewalk) có màu
+     nhựa đường tương đồng hoặc dưới gầm các phương tiện đang di chuyển.
+========================================================================================
