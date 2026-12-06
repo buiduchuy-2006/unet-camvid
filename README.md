@@ -47,39 +47,51 @@ camvid_lane_warning/
 
 ---
 
-## 🚀 Hướng dẫn Cài đặt & Chạy Dự án
+🚀 Hướng dẫn Tải về, Cài đặt & Chạy Dự án
+1. Tải mã nguồn từ GitHub
+Bash
+git clone [https://github.com/buiduchuy-2006/unet-camvid.git](https://github.com/buiduchuy-2006/unet-camvid.git)
+cd unet-camvid
+2. Tải tệp trọng số mô hình (best_unet_camvid.pth)
+Do tệp trọng số đã huấn luyện có dung lượng 355 MB (vượt giới hạn 100 MB của GitHub), vui lòng tải tệp theo đường dẫn sau trước khi chạy:
 
-### 1. Cài đặt thư viện
-```bash
+Link tải best_unet_camvid.pth: https://drive.google.com/file/d/1UiY1gPEChyJa8R-V50eXGqVVmWtDXRIp/view?usp=drive_link
+
+Tạo thư mục weights ngay trong thư mục gốc dự án và đặt tệp vừa tải vào đúng vị trí: weights/best_unet_camvid.pth.
+
+3. Tạo môi trường ảo và cài đặt thư viện
+Bash
+python -m venv .venv
+
+# Kích hoạt môi trường ảo trên Windows:
+.venv\Scripts\activate
+# (Hoặc trên Git Bash / macOS / Linux: source .venv/Scripts/activate)
+
+# Cài đặt thư viện
 pip install -r requirements.txt
-```
+4. Khởi chạy Giao diện Web App Demo (Apple CarPlay HUD)
+Bash
+streamlit run app.py
+Truy cập địa chỉ http://localhost:8501, chọn video mẫu có sẵn (cam_oto.mp4, video-duongcong.mp4) hoặc tải video hành trình lên và bấm Khởi chạy Màn hình Giám sát CarPlay.
 
-### 2. Huấn luyện mô hình U-Net (Tuần 5)
-```bash
+🛠️ Các lệnh chạy từng giai đoạn thực nghiệm (CLI)
+Huấn luyện mô hình U-Net (Tuần 5):
+
+Bash
 python src/train_eval.py --epochs 20 --batch_size 4 --lr 1e-4
-```
+Phân tích lỗi & Xuất Confusion Matrix (Tuần 6):
 
-### 3. Phân tích lỗi & Xuất Confusion Matrix (Tuần 6)
-```bash
+Bash
 python src/error_analysis.py --split val --top_k 5 --dpi 300
-```
+Chạy Hệ thống Cảnh báo Chệch làn đường (Tuần 7):
 
-### 4. Chạy Hệ thống Cảnh báo Chệch làn đường (Tuần 7)
-```bash
-# Chạy thực nghiệm mô phỏng góc nhìn Việt Nam (Lật ngang ảnh CamVid + Chế độ làn phải VN)
+Bash
+# Mô phỏng góc nhìn Việt Nam (Lật ngang ảnh CamVid + Chế độ làn phải VN)
 python src/lane_warning.py --simulate_vn --traffic_mode VN --max_frames 20 --output_dir outputs/week7_vn_experiment
 
-# Chạy trên video hoặc ảnh giao thông Việt Nam thực tế từ bên ngoài
-python src/lane_warning.py --input duong_pho_vn.mp4 --traffic_mode VN --max_frames 100
-```
+# Chạy trên video giao thông Việt Nam thực tế
+python src/lane_warning.py --input cam_oto.mp4 --traffic_mode VN --max_frames 100
+Xuất biểu đồ tổng kết quá trình huấn luyện (Tuần 8):
 
-### 5. Xuất biểu đồ tổng kết quá trình huấn luyện (Tuần 8)
-```bash
+Bash
 python src/plot_history.py
-```
-
-### 6. Khởi chạy Giao diện Web App Demo bằng Streamlit (Tuần 8)
-```bash
-streamlit run app.py
-```
-
