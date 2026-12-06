@@ -37,14 +37,54 @@ class CamVidDataset(Dataset):
     def __init__(self, root_dir="data/CamVid", split="train", image_size=(360, 480),
                  num_classes_mode="3_classes", augment=False, transform=None, csv_path=None):
         super().__init__()
+        # Tương thích nếu truyền transform ở tham số thứ 3 (như make_transform(256))
+        if callable(image_size) and transform is None:
+            transform = image_size
+            image_size = (256, 256)
+
         self.root_dir = root_dir
         self.split = split
         self.image_size = image_size
         self.num_classes_mode = num_classes_mode
         self.augment = augment
         self.transform = transform
-        self.image_dir = os.path.join(root_dir, split)
-        self.mask_dir = os.path.join(root_dir, f"{split}_labels")
+
+        # Hỗ trợ đường dẫn linh hoạt cả dạng mới (root_dir='data/CamVid', split='train')
+        # lẫn dạng cũ (img_dir='../data/train', mask_dir='../data/trainannot')
+        if os.path.isdir(str(root_dir)) and isinstance(split, str) and os.path.isdir(split):
+            self.image_dir = root_dir
+            self.mask_dir = split
+        else:
+            candidates = [
+                root_dir,
+                os.path.join(root_dir, "CamVid"),
+                os.path.join(os.path.dirname(root_dir), "CamVid"),
+                "data/CamVid",
+                "../data/CamVid",
+            ]
+            split_name = os.path.basename(split).replace("annot", "").replace("_labels", "")
+            if not split_name or split_name not in ("train", "val", "test"):
+                split_name = os.path.basename(root_dir)
+            if split_name not in ("train", "val", "test"):
+                split_name = "train"
+
+            found = False
+            for base in candidates:
+                cand_img = os.path.join(base, split_name)
+                for m_suffix in [f"{split_name}_labels", f"{split_name}annot", f"{split_name}_annot"]:
+                    cand_msk = os.path.join(base, m_suffix)
+                    if os.path.isdir(cand_img) and os.path.isdir(cand_msk):
+                        self.image_dir = cand_img
+                        self.mask_dir = cand_msk
+                        found = True
+                        break
+                if found:
+                    break
+
+            if not found:
+                self.image_dir = os.path.join(root_dir, split)
+                self.mask_dir = os.path.join(root_dir, f"{split}_labels")
+
         self.class_rgb_dict = dict(CAMVID_DEFAULT_CLASSES)
         self.color_to_label = self._build_color_mapping()
         self.samples = self._collect_samples()
@@ -124,6 +164,13 @@ class CamVidDataset(Dataset):
         img_path, mask_path = self.samples[idx]
         image = Image.open(img_path).convert("RGB")
         mask = Image.open(mask_path).convert("RGB")
+
+        if self.transform is not None:
+            raw_mask = Image.open(mask_path)
+            raw_mask_np = np.array(raw_mask)
+            if raw_mask_np.ndim == 3:
+                raw_mask_np = raw_mask_np[:, :, 0]
+            return self.transform(image, raw_mask_np)
 
         image = TF.resize(image, list(self.image_size), interpolation=InterpolationMode.BILINEAR)
         mask = TF.resize(mask, list(self.image_size), interpolation=InterpolationMode.NEAREST)

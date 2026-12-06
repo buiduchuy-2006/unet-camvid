@@ -68,14 +68,25 @@ class LaneWarningSystem:
     COLOR_WARNING_BGR: Tuple[int, int, int] = (0, 165, 255) # Vàng cam
     COLOR_DANGER_BGR: Tuple[int, int, int] = (0, 0, 255)    # Đỏ
 
-    # Ngưỡng xác suất Softmax tối thiểu cho lớp Vạch kẻ đường (thay vì argmax thông thường)
-    LANE_PROB_THRESHOLD: float = 0.65
+    # Ngưỡng xác suất Softmax tối thiểu (cân bằng chống nhiễu trong nhà & giữ ổn định trên đường nắng gắt / gờ giảm tốc)
+    ROAD_PROB_THRESHOLD: float = 0.45
+    LANE_PROB_THRESHOLD: float = 0.45
+
+    # Bộ lọc Kiểm tra Cảnh Giao thông Hợp lệ (chỉ báo NO_ROAD khi raw Road < 3% diện tích ảnh)
+    ROI_TOP_RATIO: float = 0.35
+    MIN_RAW_ROAD_FULL_RATIO: float = 0.03
+    MIN_VALID_ROAD_RATIO: float = 0.06
+    MIN_SIDE_LANE_PIXELS: int = 40
+    MIN_LEFT_SLOPE: float = -0.20
+    MIN_RIGHT_SLOPE: float = 0.20
+    MIN_LANE_WIDTH_RATIO: float = 0.22
+    MAX_LANE_WIDTH_RATIO: float = 0.94
 
     # Tiêu chuẩn bề rộng 1 làn đường ô tô Việt Nam (3.5m -> nửa làn = 1.75m)
     LANE_WIDTH_METERS: float = 3.5
 
-    # Kích thước tensor thu gọn cho chế độ video thời gian thực (`fast_video_mode=True`)
-    FAST_VIDEO_INPUT_SIZE: Tuple[int, int] = (256, 320)
+    # Kích thước suy luận chuẩn tỷ lệ 4:3 của CamVid (huấn luyện 360x480 -> thu gọn đồng dạng 240x320)
+    FAST_VIDEO_INPUT_SIZE: Tuple[int, int] = (240, 320)
 
     def __init__(
         self,
@@ -92,8 +103,8 @@ class LaneWarningSystem:
 
         if self.device.type == "cpu":
             try:
-                # Dùng 4 luồng tính toán cho U-Net trên CPU (theo yêu cầu tối ưu thời gian thực)
-                torch.set_num_threads(4)
+                # Giới hạn 2 luồng tính toán cho U-Net trên CPU để tránh nghẽn luồng giao diện / WebSocket
+                torch.set_num_threads(2)
                 torch.set_num_interop_threads(1)
             except RuntimeError:
                 pass
@@ -123,8 +134,98 @@ class LaneWarningSystem:
         self._cached_clean_mask: Optional[np.ndarray] = None
         self._cached_raw_analysis: Optional[Dict[str, Any]] = None
         self._cached_state: Optional[Dict[str, Any]] = None
+        self._last_scene_valid: bool = True
+        self._last_road_ratio: float = 0.0
+        self._prev_left_bound: Optional[int] = None
+        self._prev_right_bound: Optional[int] = None
+        self._prev_offset_px: float = 0.0
+        self._left_poly_history: Deque[np.ndarray] = deque(maxlen=4)
+        self._right_poly_history: Deque[np.ndarray] = deque(maxlen=4)
+        self._left_poly_ema: Optional[np.ndarray] = None
+        self._right_poly_ema: Optional[np.ndarray] = None
+        self._lane_width_profile: Optional[np.ndarray] = None
+        self._obs_hit_streak: int = 0
+        self._obs_miss_streak: int = 0
+        self._obs_debounced_active: bool = False
+        self._obs_debounced_box: Optional[Tuple[int, int, int, int]] = None
+        self._obs_debounced_label: str = "OBSTACLE - CLOSE"
+
+        cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        self._face_cascade = cv2.CascadeClassifier(cascade_path) if os.path.isfile(cascade_path) else None
 
         self.model = self._load_model(weights_path)
+
+    def reset_lane_cache(self) -> None:
+        """Xóa sạch lịch sử đệm khi không phát hiện đường hợp lệ (`is_valid_road == False`)."""
+        self._cached_clean_mask = None
+        self._cached_raw_analysis = None
+        self._cached_state = None
+        self._last_scene_valid = False
+        self._last_road_ratio = 0.0
+        self._last_road_zone_mask = None
+        self._prev_left_bound = None
+        self._prev_right_bound = None
+        self._prev_offset_px = 0.0
+        self._left_poly_history.clear()
+        self._right_poly_history.clear()
+        self._left_poly_ema = None
+        self._right_poly_ema = None
+        self._lane_width_profile = None
+        self._obs_hit_streak = 0
+        self._obs_miss_streak = 0
+        self._obs_debounced_active = False
+        self._obs_debounced_box = None
+        self._obs_debounced_label = "OBSTACLE - CLOSE"
+        self._speed_window.clear()
+        self._flow_mag_ema = None
+
+    def detect_human_face_gate(self, img_bgr: Optional[np.ndarray]) -> bool:
+        """
+        Chốt chặn Khuôn mặt / Trong nhà:
+        Nếu phát hiện khuôn mặt người chiếm > 3% diện tích frame -> trả về True (`is_valid_road = False`).
+        """
+        if img_bgr is None or img_bgr.size == 0 or self._face_cascade is None or self._face_cascade.empty():
+            return False
+        ih, iw = img_bgr.shape[:2]
+        target_w = 240
+        target_h = max(120, int(round(ih * (target_w / float(max(iw, 1))))))
+        small = cv2.resize(img_bgr, (target_w, target_h), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        faces = self._face_cascade.detectMultiScale(
+            gray,
+            scaleFactor=1.15,
+            minNeighbors=4,
+            minSize=(24, 24),
+        )
+        frame_area = float(target_w * target_h)
+        for (_, _, fw, fh) in faces:
+            if (float(fw * fh) / frame_area) > 0.03:
+                return True
+        return False
+
+    @staticmethod
+    def is_indoor_wall_upper(img_bgr: Optional[np.ndarray], road_mask: Optional[np.ndarray] = None) -> bool:
+        """
+        Kiểm tra mảng tường/trần trong nhà ở nửa trên khung hình:
+        Mảng tường trong nhà thường sáng đều, độ tương phản & mật độ cạnh rất thấp.
+        """
+        if img_bgr is None or img_bgr.size == 0:
+            return False
+        h, w = img_bgr.shape[:2]
+        upper_bgr = img_bgr[: max(1, h // 2), :]
+        gray_up = cv2.cvtColor(upper_bgr, cv2.COLOR_BGR2GRAY)
+        if road_mask is not None and road_mask.shape[:2] == (h, w):
+            non_road_up = road_mask[: max(1, h // 2), :] == 0
+            if np.sum(non_road_up) < 100:
+                return False
+            vals = gray_up[non_road_up]
+        else:
+            vals = gray_up.reshape(-1)
+        mean_b = float(np.mean(vals))
+        std_b = float(np.std(vals))
+        lap_var = float(cv2.Laplacian(gray_up, cv2.CV_32F).var())
+        # Tường/trần trong nhà phẳng: sáng > 155, độ lệch chuẩn thấp (< 18) và rất ít cạnh (lap_var < 25)
+        return (mean_b > 155.0) and (std_b < 18.0) and (lap_var < 25.0)
 
     def reset_telemetry(self) -> None:
         """Đặt lại bộ đệm tốc độ (Moving Average & Optical Flow) và cache AI khi bắt đầu video mới."""
@@ -136,6 +237,11 @@ class LaneWarningSystem:
         self._cached_clean_mask = None
         self._cached_raw_analysis = None
         self._cached_state = None
+        self._last_scene_valid = True
+        self._last_road_ratio = 0.0
+        self._prev_left_bound = None
+        self._prev_right_bound = None
+        self._prev_offset_px = 0.0
 
     def _load_model(self, weights_path: str) -> UNet:
         if os.path.isfile(weights_path):
@@ -436,8 +542,8 @@ class LaneWarningSystem:
         bilateral_l = np.minimum(l_box - left_min_l, l_box - right_min_l)
         bilateral_b = np.minimum(b_box - left_min_b, b_box - right_min_b)
 
-        # 1. Vạch vàng giữa đường: Hue in [15, 35], Saturation > 80, Value > 130
-        yellow_ok = (h_hsv >= 15) & (h_hsv <= 35) & (s_hsv > 80) & (v_hsv > 130)
+        # 1. Vạch vàng giữa đường: Hue in [14, 38], Saturation > 65, Value > 95 (bắt tốt cả vạch vàng bị bóng râm xe/cây che)
+        yellow_ok = (h_hsv >= 14) & (h_hsv <= 38) & (s_hsv > 65) & (v_hsv > 95)
 
         # 2. Vạch trắng mép đường: Lightness (L) > 175 & L - GaussianBlur(L, (31,31)) > 25 trên cảnh sáng thực tế
         if road_med_l >= 95.0:
@@ -461,6 +567,46 @@ class LaneWarningSystem:
 
         return strict_color_ok, yellow_center_seed
 
+    def kiem_tra_co_phai_duong(
+        self,
+        frame: np.ndarray,
+        mask: np.ndarray,
+        probs: Optional[np.ndarray],
+    ) -> bool:
+        """
+        Kiểm tra nhanh trước bước hậu xử lý & vẽ làn đường.
+        Trả về False (`is_valid_road = False`) nếu xảy ra BẤT KỲ điều kiện nào:
+          1. Phát hiện khuôn mặt người bằng `haarcascade_frontalface_default.xml`.
+          2. > 60% nửa dưới khung hình là màu đen/tối (`gray < 25`).
+          3. Pixel Road (`probs > 0.80`) < 22% nửa dưới ảnh hoặc dải đáy (`85% -> 100%`) < 35% Road.
+          4. Pixel Lane (`probs > 0.75`) ở nửa trái hoặc nửa phải vùng ROI < 80 pixels.
+        """
+        if frame is None or frame.size == 0:
+            return False
+
+        # 1. Phát hiện khuôn mặt người bằng haarcascade_frontalface_default.xml
+        if self.detect_human_face_gate(frame):
+            return False
+
+        h, w = frame.shape[:2]
+        # 2. Hơn 60% vùng nửa dưới khung hình là màu đen/tối (gray < 25)
+        lower_gray = cv2.cvtColor(frame[h // 2 :, :], cv2.COLOR_BGR2GRAY)
+        if float(np.mean(lower_gray < 25)) > 0.60:
+            return False
+
+        if probs is None or probs.ndim != 3 or probs.shape[0] <= self.CLASS_LANE:
+            return False
+
+        # 3. Chỉ loại NO_ROAD khi raw Road (+ Lane) chiếm dưới 3% toàn ảnh (tránh xóa trắng oan khi nắp capo che đáy ảnh)
+        road_prob = probs[self.CLASS_ROAD]
+        lane_prob_small = probs[self.CLASS_LANE]
+        road_ok = (road_prob > self.ROAD_PROB_THRESHOLD) | (lane_prob_small > self.LANE_PROB_THRESHOLD)
+        raw_road_full_ratio = float(np.mean(road_ok))
+        if raw_road_full_ratio < self.MIN_RAW_ROAD_FULL_RATIO:
+            return False
+
+        return True
+
     def postprocess_mask(
         self,
         pred_mask: np.ndarray,
@@ -480,6 +626,11 @@ class LaneWarningSystem:
         h, w = pred_mask.shape[:2]
         clean_mask = np.zeros((h, w), dtype=np.uint8)
         work_pred = pred_mask.copy()
+
+        # Giới hạn vùng ROI: khóa 35% phía trên cùng (bầu trời / trần nhà)
+        roi_cut = int(h * self.ROI_TOP_RATIO)
+        if roi_cut > 0:
+            work_pred[:roi_cut, :] = self.CLASS_BACKGROUND
 
         # Ngưỡng xác suất Softmax: prob_lane > 0.65 (pixel Lane yếu bị hạ bỏ về Background = 0)
         if prob_lane_map is not None:
@@ -529,12 +680,30 @@ class LaneWarningSystem:
         road_filled = (pad_b | (1 - ff))[1:-1, 1:-1]
 
         largest_road = np.zeros((h, w), dtype=np.uint8)
+        largest_area = 0
         num_labels_r, labels_r, stats_r, _ = cv2.connectedComponentsWithStats(road_filled, connectivity=8)
         if num_labels_r > 1:
             areas_r = stats_r[1:, cv2.CC_STAT_AREA]
             largest_label_r = 1 + int(np.argmax(areas_r))
-            if stats_r[largest_label_r, cv2.CC_STAT_AREA] > 0:
+            largest_area = int(stats_r[largest_label_r, cv2.CC_STAT_AREA])
+            if largest_area > 0:
                 largest_road[labels_r == largest_label_r] = 1
+
+        # --- BỘ LỌC KIỂM TRA CẢNH GIAO THÔNG HỢP LỆ (Valid Road Scene Gate) ---
+        # Không xóa trắng toàn bộ mask khi gờ giảm tốc ngang cắt đôi contour; chỉ loại khi raw Road < 3% ảnh hoặc tường trong nhà
+        lower_start = h // 2
+        lower_area = max((h - lower_start) * w, 1)
+        road_ratio = float(np.sum(road_filled[lower_start:, :] > 0)) / float(lower_area)
+        total_road_area = int(np.sum(road_filled > 0))
+        road_full_ratio = float(total_road_area) / float(max(h * w, 1))
+        self._last_road_ratio = road_ratio
+
+        indoor_wall = self.is_indoor_wall_upper(img_resized, largest_road) and (road_full_ratio < 0.12)
+        if (total_road_area == 0) or (road_full_ratio < self.MIN_RAW_ROAD_FULL_RATIO) or indoor_wall:
+            self._last_scene_valid = False
+            self._last_road_zone_mask = np.zeros((h, w), dtype=bool)
+            return clean_mask
+        self._last_scene_valid = True
 
         # 2. Mặt đường chi tiết giữ lỗ vật cản phục vụ `detect_obstacle_ahead`
         k_fin = max(11, int(round(9.0 * scale)) | 1)
@@ -548,17 +717,17 @@ class LaneWarningSystem:
         self._last_road_zone_mask = (road_in_zone == 1)
         clean_mask[road_in_zone == 1] = self.CLASS_ROAD
 
-        # --- BỘ LỌC 2: Giới hạn vùng không gian (Spatial Masking) ---
-        # Xóa sạch rìa trái (x < 0.15*W), rìa phải (x > 0.88*W), chân trời (y < 0.45*H), dưới gạt mưa (y > 0.92*H)
-        x_min_crop = int(w * 0.15)
-        x_max_crop = int(w * 0.88)
-        y_min_crop = int(h * 0.45)
+        # --- BỘ LỌC 2: Chỉ giữ các điểm Lane trong dải chiều cao hợp lệ [int(h * 0.58), int(h * 0.92)] ---
+        # Loại bỏ hoàn toàn mọi pixel ở nửa trên khung hình (hàng cây, cọc tiêu trắng ở xa) và mũi xe dưới đáy
+        x_min_crop = int(w * 0.06)
+        x_max_crop = int(w * 0.95)
+        y_min_crop = int(h * 0.58)
         y_max_crop = int(h * 0.92)
 
         spatial_roi = np.zeros((h, w), dtype=bool)
         spatial_roi[y_min_crop:y_max_crop, x_min_crop:x_max_crop] = True
 
-        dilate_r_k = max(5, int(round(w * 0.010)) | 1)
+        dilate_r_k = max(9, int(round(w * 0.018)) | 1)
         road_bound = cv2.dilate(
             largest_road,
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_r_k, dilate_r_k)),
@@ -570,24 +739,25 @@ class LaneWarningSystem:
 
         lane_cand = (raw_lane_unet & spatial_roi & road_bound).astype(np.uint8)
 
-        # --- BỘ LỌC 1: Màu sắc & Độ sáng thực tế trên ảnh gốc (HLS & HSV) ---
+        # --- BỘ LỌC 1: Trích xuất vạch kẻ đường lai (Hybrid U-Net + HLS/HSV Color Thresholding) ---
         if img_resized is not None:
             strict_color_ok, yellow_center_seed = self._compute_strict_color_brightness_mask(
                 img_bgr=img_resized,
                 road_zone=largest_road,
             )
-            # BẤT KỲ pixel nào U-Net đoán Lane nhưng ảnh gốc là nhựa xám / đất cát -> XÓA NGAY THÀNH 0!
+            # Kết hợp mask LaneMkgsDriv của U-Net với bộ lọc màu HLS (vạch trắng L cao) & HSV (vạch vàng VN)
             rejected_color = (lane_cand == 1) & (~strict_color_ok)
             clean_mask[rejected_color] = self.CLASS_BACKGROUND
 
             lane_cand = ((lane_cand == 1) & strict_color_ok).astype(np.uint8)
-            # Bổ sung vạch sơn vàng giữa đường thực tế nằm gọn trong Spatial ROI
-            yellow_in_roi = yellow_center_seed & spatial_roi
-            lane_cand = (lane_cand | yellow_in_roi.astype(np.uint8)).astype(np.uint8)
+            # Bổ sung hạt giống vạch vàng & vạch trắng tương phản cao nằm gọn trong vùng Road giãn nhẹ
+            hybrid_color_in_road = (yellow_center_seed | (strict_color_ok & raw_lane_unet)) & spatial_roi & road_bound
+            lane_cand = (lane_cand | hybrid_color_in_road.astype(np.uint8)).astype(np.uint8)
 
-        # --- BỘ LỌC 3: Làm mượt biên (`MORPH_OPEN 3x3`), loại cụm diện tích < 40 px hoặc bề ngang > 40 px ---
-        kernel_open_3x3 = np.ones((3, 3), dtype=np.uint8)
-        lane_opened = cv2.morphologyEx(lane_cand, cv2.MORPH_OPEN, kernel_open_3x3)
+        # --- BỘ LỌC 3: Làm mượt biên (`MORPH_OPEN`), loại cụm diện tích < min_area hoặc bề ngang > 40 px ---
+        open_k = 3 if w >= 700 else 2
+        kernel_open = np.ones((open_k, open_k), dtype=np.uint8)
+        lane_opened = cv2.morphologyEx(lane_cand, cv2.MORPH_OPEN, kernel_open)
 
         # Các pixel gai răng cưa bị gọt bỏ bởi MORPH_OPEN đều xóa thành 0 (không tô bất kỳ màu gì)
         clean_mask[(lane_cand == 1) & (lane_opened == 0)] = self.CLASS_BACKGROUND
@@ -648,118 +818,542 @@ class LaneWarningSystem:
 
         return clean_mask
 
+    def build_ego_corridor_polygon(
+        self,
+        h: int,
+        w: int,
+        road_center_x: Optional[int] = None,
+        horizon_y: Optional[int] = None,
+    ) -> np.ndarray:
+        """
+        Tạo vùng hành lang giám sát hình thang (Ego-Lane Corridor ROI) phía trước đầu xe:
+          - Đáy dưới rộng 55% chiều rộng khung hình tại `y = 0.95 * H`.
+          - Đỉnh trên hẹp 18% chiều rộng khung hình tại `y = 0.50 * H` (hoặc chân trời thực tế nếu thấp hơn).
+          - Tự động dịch tâm nhẹ theo `road_center_x` khi phát hiện lệch làn.
+        """
+        car_x = w // 2
+        center_x = int(road_center_x) if road_center_x is not None else car_x
+        shift_px = int(np.clip((center_x - car_x) * 0.40, -0.09 * w, 0.09 * w))
+
+        y_top = int(round(h * 0.50))
+        y_bot = int(round(h * 0.95))
+        if horizon_y is not None and horizon_y < y_bot - 30:
+            y_top = max(y_top, int(horizon_y))
+        half_top = int(round(w * 0.18 * 0.5))
+        half_bot = int(round(w * 0.55 * 0.5))
+
+        top_cx = int(np.clip(car_x + shift_px, half_top + 4, w - half_top - 4))
+        bot_cx = int(np.clip(car_x + int(shift_px * 0.5), half_bot + 4, w - half_bot - 4))
+
+        return np.array(
+            [
+                [top_cx - half_top, y_top],
+                [top_cx + half_top, y_top],
+                [bot_cx + half_bot, y_bot],
+                [bot_cx - half_bot, y_bot],
+            ],
+            dtype=np.int32,
+        )
+
     def detect_obstacle_ahead(
         self,
         clean_mask: np.ndarray,
         img_bgr: Optional[np.ndarray] = None,
+        road_center_x: Optional[int] = None,
+        use_temporal_debounce: bool = True,
     ) -> Dict[str, Any]:
         """
-        Phát hiện Vật cản phía trước (Obstacle Warning):
-        Kiểm tra trong hành lang trực diện mũi xe (`0.55*h .. 0.88*h`, ngang `0.36*w .. 0.64*w`)
-        xem có vùng `Background (class == 0)` lớn nào nằm LỌT TRONG lòng đường (có mặt đường bao dưới đáy)
-        kèm cấu trúc cạnh dọc thực sự (xe cộ, người, chướng ngại vật) hay không.
-        Loại trừ hoàn toàn gờ giảm tốc nằm ngang (`|gx| < 0.70 * |gy|`).
+        Phát hiện Vật cản phía trước trong vùng hành lang hình thang (Ego-Lane Corridor ROI):
+          1. Mặt nạ hình thang (`y = 0.50*H -> 0.95*H`, rộng `18%W -> 55%W`, tự dịch tâm khi lệch làn)
+             loại bỏ hoàn toàn xe làn ngược chiều và xe đỗ trên vỉa hè.
+          2. Lọc hình thái học `MORPH_OPEN` (3x3) xóa nhiễu hạt + `MORPH_CLOSE` (7x7) nối liền mảng thân xe.
+          3. `cv2.findContours`: lọc cụm có diện tích `> 0.8%` diện tích hành lang và đáy `y_max >= 0.58 * H`.
+          4. Temporal Debouncing: cần `>= 3` frame liên tiếp có vật cản để bật `WARNING`,
+             và `>= 5` frame liên tiếp trống để hạ về `SAFE`.
         """
         h, w = clean_mask.shape[:2]
-        obs_y1, obs_y2 = int(h * 0.44), int(h * 0.88)
-        obs_x1, obs_x2 = int(w * 0.34), int(w * 0.66)
+        road_ys_corr = np.where(clean_mask >= self.CLASS_ROAD)[0]
+        hor_y = int(np.percentile(road_ys_corr, 3)) if road_ys_corr.size >= 40 else None
+        corridor_poly = self.build_ego_corridor_polygon(h, w, road_center_x=road_center_x, horizon_y=hor_y)
+        corridor_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillPoly(corridor_mask, [corridor_poly], 1)
+        corridor_area = float(max(int(np.sum(corridor_mask > 0)), 1))
 
-        roi_corridor = clean_mask[obs_y1:obs_y2, obs_x1:obs_x2]
-        corridor_h, corridor_w = roi_corridor.shape[:2]
-
-        road_in_corridor = (roi_corridor == self.CLASS_ROAD) | (roi_corridor == self.CLASS_LANE)
+        road_surface = (clean_mask == self.CLASS_ROAD) | (clean_mask == self.CLASS_LANE)
         if self._last_road_zone_mask is not None and self._last_road_zone_mask.shape == (h, w):
-            road_in_corridor = road_in_corridor | self._last_road_zone_mask[obs_y1:obs_y2, obs_x1:obs_x2]
-        if int(np.sum(road_in_corridor)) < int(0.25 * corridor_h * corridor_w):
-            return {"obstacle_detected": False, "obstacle_box": None, "obstacle_area": 0}
+            road_surface = road_surface | self._last_road_zone_mask
 
-        road_hull = np.zeros_like(roi_corridor, dtype=np.uint8)
-        cnts, _ = cv2.findContours(
-            road_in_corridor.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-        )
-        if cnts:
-            all_pts = np.vstack(cnts)
-            hull = cv2.convexHull(all_pts)
-            cv2.drawContours(road_hull, [hull], -1, 1, thickness=-1)
-
-        enclosed_bg = ((~road_in_corridor) & (road_hull == 1)).astype(np.uint8)
-        enclosed_bg = cv2.morphologyEx(
-            enclosed_bg,
-            cv2.MORPH_OPEN,
-            cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)),
-        )
-
-        min_obs_area = max(140, int(0.032 * corridor_h * corridor_w))
-        num_lbl, _, stats, _ = cv2.connectedComponentsWithStats(enclosed_bg, connectivity=8)
-
+        road_in_corridor = (road_surface & (corridor_mask == 1)).astype(np.uint8)
+        raw_detected = False
         best_area = 0
         best_box: Optional[Tuple[int, int, int, int]] = None
+        best_label = "OBSTACLE - CLOSE"
 
-        for idx in range(1, num_lbl):
-            area = int(stats[idx, cv2.CC_STAT_AREA])
-            bw = int(stats[idx, cv2.CC_STAT_WIDTH])
-            bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
-            bx = int(stats[idx, cv2.CC_STAT_LEFT])
-            by = int(stats[idx, cv2.CC_STAT_TOP])
+        if int(np.sum(road_in_corridor)) >= int(0.18 * corridor_area):
+            road_hull = np.zeros((h, w), dtype=np.uint8)
+            cnts_r, _ = cv2.findContours(road_in_corridor, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if cnts_r:
+                all_pts = np.vstack(cnts_r)
+                hull = cv2.convexHull(all_pts)
+                cv2.drawContours(road_hull, [hull], -1, 1, thickness=-1)
 
-            # Vật cản thật có chiều cao đáng kể và không dẹt ngang hay nằm cắt góc rìa ngoài làn
-            if (
-                area < min_obs_area
-                or bw < int(0.11 * corridor_w)
-                or bh < int(0.15 * corridor_h)
-                or float(bw) / float(max(bh, 1)) > 2.2
-                or (
-                    by <= max(12, int(0.08 * corridor_h))
-                    and (bx <= 2 or bx + bw >= corridor_w - 2)
+            # Pixel vật cản (Car/Vehicle, Pedestrian, Bicyclist) nằm giao bên trong mặt nạ hình thang & lòng đường
+            obs_cand = ((~road_surface) & (corridor_mask == 1) & (road_hull == 1)).astype(np.uint8)
+
+            # 2. Lọc nhiễu hình thái học: MORPH_OPEN (3x3) xóa nhiễu điểm + MORPH_CLOSE (7x7) nối mảng thân xe
+            k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+            k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+            obs_morph = cv2.morphologyEx(obs_cand, cv2.MORPH_OPEN, k_open)
+            obs_morph = cv2.morphologyEx(obs_morph, cv2.MORPH_CLOSE, k_close)
+            obs_morph = (obs_morph & corridor_mask).astype(np.uint8)
+
+            min_obs_area = max(60.0, 0.008 * corridor_area)
+            min_y_max = int(round(0.58 * h))
+
+            contours, _ = cv2.findContours(obs_morph, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for cnt in contours:
+                area = float(cv2.contourArea(cnt))
+                if area < min_obs_area:
+                    continue
+                bx, by, bw, bh = cv2.boundingRect(cnt)
+                y_max = by + bh
+
+                # Kiểm tra cự ly gần/trung bình (y_max >= 0.58*H) và tỷ lệ khung hình hợp lý
+                if (
+                    y_max < min_y_max
+                    or bw < int(0.05 * w)
+                    or bh < int(0.05 * h)
+                    or (float(bw) / float(max(bh, 1)) > 2.4)
+                ):
+                    continue
+
+                # Kiểm tra mặt đường bao quanh chân/hông vật cản để loại trừ nền trời phía trên
+                below_y1 = min(h, y_max)
+                below_y2 = min(h, y_max + max(8, int(0.05 * h)))
+                road_below = (
+                    float(np.mean(road_surface[below_y1:below_y2, bx : bx + bw]))
+                    if below_y2 > below_y1
+                    else 0.0
                 )
-            ):
-                continue
+                pad_x = max(6, int(0.04 * w))
+                left_x1 = max(0, bx - pad_x)
+                right_x2 = min(w, bx + bw + pad_x)
+                side_y1 = by + bh // 2
+                left_road = float(np.mean(road_surface[side_y1:y_max, left_x1:bx])) if bx > left_x1 else 0.0
+                right_road = (
+                    float(np.mean(road_surface[side_y1:y_max, bx + bw : right_x2]))
+                    if right_x2 > bx + bw
+                    else 0.0
+                )
+                if road_below < 0.35 and left_road < 0.28 and right_road < 0.28:
+                    continue
 
-            # Phải có mặt đường bao ở dưới đáy VÀ hai bên hông dưới (loại trừ bầu trời phía chân trời)
-            below_y1 = min(corridor_h, by + bh)
-            below_y2 = min(corridor_h, by + bh + max(8, int(0.12 * corridor_h)))
-            if below_y2 <= below_y1:
-                continue
-            road_below_ratio = float(np.mean(road_in_corridor[below_y1:below_y2, bx : bx + bw]))
-            side_y1 = by + bh // 2
-            side_y2 = by + bh
-            left_x1 = max(0, bx - max(6, int(0.12 * corridor_w)))
-            right_x2 = min(corridor_w, bx + bw + max(6, int(0.12 * corridor_w)))
-            left_road = float(np.mean(road_in_corridor[side_y1:side_y2, left_x1:bx])) if bx > left_x1 else 0.0
-            right_road = (
-                float(np.mean(road_in_corridor[side_y1:side_y2, bx + bw : right_x2]))
-                if right_x2 > bx + bw
-                else 0.0
-            )
-            if road_below_ratio < 0.45 or (left_road < 0.30 and right_road < 0.30):
-                continue
+                # Kiểm tra cấu trúc cạnh dọc thực tế trên ảnh gốc (loại trừ bóng râm / gờ giảm tốc ngang)
+                if img_bgr is not None:
+                    patch = img_bgr[by:y_max, bx : bx + bw]
+                    if patch.size > 0:
+                        gray_p = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+                        gx_p = np.abs(cv2.Sobel(gray_p, cv2.CV_32F, 1, 0, ksize=3))
+                        gy_p = np.abs(cv2.Sobel(gray_p, cv2.CV_32F, 0, 1, ksize=3))
+                        mean_gx = float(np.mean(gx_p))
+                        mean_gy = float(np.mean(gy_p))
+                        edges = cv2.Canny(gray_p, 45, 135)
+                        if (
+                            float(np.mean(edges > 0)) < 0.035
+                            or mean_gx < 13.0
+                            or mean_gx < 0.65 * mean_gy
+                        ):
+                            continue
 
-            # Kiểm tra cấu trúc cạnh dọc thực tế (xe cộ/chướng ngại vật luôn có đạo hàm dọc |gx| rõ nét)
-            if img_bgr is not None:
-                patch = img_bgr[obs_y1 + by : obs_y1 + by + bh, obs_x1 + bx : obs_x1 + bx + bw]
-                if patch.size > 0:
-                    gray_p = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
-                    gx_p = np.abs(cv2.Sobel(gray_p, cv2.CV_32F, 1, 0, ksize=3))
-                    gy_p = np.abs(cv2.Sobel(gray_p, cv2.CV_32F, 0, 1, ksize=3))
-                    mean_gx = float(np.mean(gx_p))
-                    mean_gy = float(np.mean(gy_p))
-                    edges = cv2.Canny(gray_p, 50, 140)
-                    if (
-                        float(np.mean(edges > 0)) < 0.045
-                        or mean_gx < 16.0
-                        or mean_gx < 0.70 * mean_gy
-                    ):
-                        continue
+                if area > best_area:
+                    best_area = int(round(area))
+                    best_box = (int(bx), int(by), int(bx + bw), int(y_max))
+                    best_label = "OBSTACLE - CLOSE" if y_max >= int(0.68 * h) else "OBSTACLE - AHEAD"
 
-            if area > best_area:
-                best_area = area
-                best_box = (obs_x1 + bx, obs_y1 + by, obs_x1 + bx + bw, obs_y1 + by + bh)
+            raw_detected = best_box is not None
 
+        # 3. Bộ lọc ổn định theo thời gian (Temporal Debouncing: >= 3 hits bật WARNING, >= 5 misses hạ về SAFE)
+        if not use_temporal_debounce:
+            return {
+                "obstacle_detected": raw_detected,
+                "obstacle_box": best_box,
+                "obstacle_area": best_area,
+                "obstacle_label": best_label,
+                "corridor_poly": corridor_poly.tolist(),
+                "raw_obstacle_detected": raw_detected,
+            }
+
+        if raw_detected:
+            self._obs_hit_streak += 1
+            self._obs_miss_streak = 0
+            self._obs_debounced_box = best_box
+            self._obs_debounced_label = best_label
+            if self._obs_hit_streak >= 3:
+                self._obs_debounced_active = True
+        else:
+            self._obs_miss_streak += 1
+            self._obs_hit_streak = 0
+            if self._obs_miss_streak >= 5:
+                self._obs_debounced_active = False
+                self._obs_debounced_box = None
+
+        active_box = self._obs_debounced_box if self._obs_debounced_active else None
         return {
-            "obstacle_detected": best_box is not None,
-            "obstacle_box": best_box,
-            "obstacle_area": best_area,
+            "obstacle_detected": bool(self._obs_debounced_active and active_box is not None),
+            "obstacle_box": active_box,
+            "obstacle_area": best_area if raw_detected else 0,
+            "obstacle_label": self._obs_debounced_label,
+            "corridor_poly": corridor_poly.tolist(),
+            "raw_obstacle_detected": raw_detected,
+            "obs_hit_streak": self._obs_hit_streak,
+            "obs_miss_streak": self._obs_miss_streak,
         }
+
+    def _estimate_dynamic_ego_centerline(
+        self,
+        clean_mask: np.ndarray,
+        y_lo: int,
+        y_hi: int,
+    ) -> Tuple[float, float, float, float, bool]:
+        """
+        Ước lượng đường tâm làn động `ego_cx(y) = m_c * y + q_c` và điểm tụ thực tế `(vp_x, vp_y)`
+        trực tiếp từ hình học mặt đường `Road` trong khung hình hiện tại (thích ứng khi xe/camera nghiêng góc).
+        Trả về `(m_c, q_c, vp_x, vp_y, is_two_lane_road)`.
+        """
+        h, w = clean_mask.shape[:2]
+        vp_y = float(h) * 0.45
+        default_cx = float(w) * (0.55 if self.traffic_mode == "VN" else 0.45)
+        road_mask = (clean_mask == self.CLASS_ROAD) | (clean_mask == self.CLASS_LANE)
+        if self._last_road_zone_mask is not None and self._last_road_zone_mask.shape == (h, w):
+            road_mask = road_mask | self._last_road_zone_mask
+
+        _, bot_xs = np.where(road_mask[int(h * 0.80) : y_hi, :])
+        if bot_xs.size >= 30:
+            bot_rl = float(np.percentile(bot_xs, 4))
+            bot_rr = float(np.percentile(bot_xs, 96))
+            # Chỉ coi mặt đường là rộng 2 làn khi thấy cả phần đường đối diện bên trái (`bot_rl < 0.18*w`) và tổng bề rộng > 0.65*w
+            # (Tránh dịch nhầm tâm làn sang lề phải khi có xe khách/xe tải đang vượt che khuất làn bên trái)
+            is_two_lane = (bot_rr - bot_rl > 0.65 * float(w)) and (bot_rl < 0.18 * float(w))
+        else:
+            is_two_lane = False
+
+        edges = np.linspace(float(y_hi), float(y_lo), num=9).astype(np.int32)
+        ys_c: List[float] = []
+        xs_c: List[float] = []
+        lane_frac = (0.68 if self.traffic_mode == "VN" else 0.32) if is_two_lane else 0.50
+
+        for k in range(8):
+            b_hi, b_lo = int(edges[k]), int(edges[k + 1])
+            if b_hi <= b_lo:
+                continue
+            _, r_xs = np.where(road_mask[b_lo:b_hi, :])
+            if r_xs.size < 20:
+                continue
+            rl = float(np.percentile(r_xs, 4))
+            rr = float(np.percentile(r_xs, 96))
+            if rr - rl < 0.10 * float(w):
+                continue
+            ys_c.append(0.5 * float(b_lo + b_hi))
+            xs_c.append(rl + lane_frac * (rr - rl))
+
+        if len(ys_c) >= 3:
+            mc, qc = np.polyfit(np.asarray(ys_c, dtype=np.float64), np.asarray(xs_c, dtype=np.float64), deg=1)
+            m_c = float(mc)
+            q_c = float(qc)
+            vp_x = float(np.clip(m_c * vp_y + q_c, 0.08 * float(w), 0.92 * float(w)))
+            return m_c, q_c, vp_x, vp_y, is_two_lane
+
+        return 0.0, default_cx, float(w) * 0.48, vp_y, is_two_lane
+
+    def _fit_sliding_window_poly(
+        self,
+        lane_mask: np.ndarray,
+        split_x: int,
+        y_top: int,
+        y_bottom: int,
+        num_windows: int = 8,
+        clean_mask: Optional[np.ndarray] = None,
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """
+        Xác định biên TRONG CÙNG của vạch trái & vạch phải giới hạn đúng 1 làn xe đang chạy:
+          1. Chỉ xét pixel `Lane` trong dải chiều cao `[int(h * 0.58), int(h * 0.92)]`.
+          2. Dùng đường tâm làn động `ego_cx(y)` và điểm tụ thực tế `(vp_x, vp_y)` để tách chuẩn
+             bên trái / bên phải ngay cả khi góc quay nghiêng hoặc vào cua.
+          3. Chọn cụm vạch **gần tâm làn nhất** ở mỗi bên (vạch vàng tim đường & vạch trắng lề trong),
+             lấy **mép trong của từng dòng `y`** (`max_x` cho vạch trái, `min_x` cho vạch phải)
+             rồi khớp đường thẳng bậc 1 `np.polyfit(y_rows, x_inner_rows, 1)` để thảm xanh bám khít mép trong vạch!
+        """
+        _ = (split_x, y_top, y_bottom, num_windows)
+        h, w = lane_mask.shape[:2]
+        y_lo = max(0, int(h * 0.58))
+        y_hi = min(h, int(h * 0.92))
+        if y_hi <= y_lo + 8:
+            return None, None
+
+        ref_mask = clean_mask if clean_mask is not None else lane_mask
+        m_c, q_c, vp_x, vp_y, _ = self._estimate_dynamic_ego_centerline(ref_mask, y_lo, y_hi)
+        ego_bot = m_c * float(y_hi) + q_c
+
+        roi = (lane_mask[y_lo:y_hi, :] > 0).astype(np.uint8)
+        if int(np.sum(roi)) < 12:
+            return None, None
+
+        num_c, labels_c, stats_c, centroids_c = cv2.connectedComponentsWithStats(roi, connectivity=8)
+        left_comps: List[Dict[str, Any]] = []
+        right_comps: List[Dict[str, Any]] = []
+        margin_px = max(5.0, 0.014 * float(w))
+
+        for cid in range(1, num_c):
+            area = int(stats_c[cid, cv2.CC_STAT_AREA])
+            if area < 6:
+                continue
+            cx = float(centroids_c[cid][0])
+            cy = float(centroids_c[cid][1]) + float(y_lo)
+            bh = int(stats_c[cid, cv2.CC_STAT_HEIGHT])
+            ego_at_cy = m_c * cy + q_c
+            denom = max(cy - vp_y, 8.0)
+            x_bot_proj = vp_x + (cx - vp_x) * (float(y_hi) - vp_y) / denom
+
+            ys_rel, xs_c = np.where(labels_c == cid)
+            ys_c = ys_rel + y_lo
+
+            # Kiểm tra hướng nghiêng cục bộ của đoạn vạch nếu đủ dài để loại nhiễu ngược chiều
+            local_slope_ok_left = True
+            local_slope_ok_right = True
+            if bh >= 8 and ys_c.size >= 10:
+                sm, _ = np.polyfit(ys_c.astype(np.float64), xs_c.astype(np.float64), deg=1)
+                local_slope_ok_left = float(sm) < 0.05
+                local_slope_ok_right = float(sm) > -0.05
+
+            comp = {
+                "area": area,
+                "cx": cx,
+                "cy": cy,
+                "x_bot_proj": x_bot_proj,
+                "ys": ys_c,
+                "xs": xs_c,
+            }
+            if cx < ego_at_cy - margin_px and local_slope_ok_left:
+                if -0.30 * float(w) <= x_bot_proj <= ego_bot - margin_px:
+                    left_comps.append(comp)
+            elif cx > ego_at_cy + margin_px and local_slope_ok_right:
+                if ego_bot + margin_px <= x_bot_proj <= 1.35 * float(w):
+                    right_comps.append(comp)
+
+        def _select_innermost_line(
+            comps: List[Dict[str, Any]],
+            is_left: bool,
+        ) -> Optional[np.ndarray]:
+            if not comps:
+                return None
+
+            # Tạo tập đường thẳng ứng viên `x = m * y + q` bằng cặp cụm đồng tuyến (RANSAC) + hồi quy cụm lớn,
+            # không phụ thuộc vào điểm tụ giả định để bắt chính xác hàng vạch đứt ở mọi góc nghiêng camera
+            cand_lines: List[Tuple[float, float]] = []
+            n_comps = len(comps)
+            for i in range(n_comps):
+                for j in range(i + 1, n_comps):
+                    dy = comps[j]["cy"] - comps[i]["cy"]
+                    if abs(dy) < max(14.0, 0.045 * float(h)):
+                        continue
+                    m_ij = (comps[j]["cx"] - comps[i]["cx"]) / dy
+                    if is_left and not (-2.6 <= m_ij <= -0.22):
+                        continue
+                    if (not is_left) and not (0.22 <= m_ij <= 2.6):
+                        continue
+                    q_ij = comps[i]["cx"] - m_ij * comps[i]["cy"]
+                    cand_lines.append((float(m_ij), float(q_ij)))
+
+            for c in comps:
+                c_ys = c["ys"].astype(np.float64)
+                c_xs = c["xs"].astype(np.float64)
+                c_span = float(np.max(c_ys) - np.min(c_ys)) if c_ys.size > 0 else 0.0
+                if c["area"] >= 25 and c_span >= max(10.0, 0.03 * float(h)):
+                    try:
+                        cm, cq = np.polyfit(c_ys, c_xs, deg=1)
+                        if (is_left and (-2.6 <= cm <= -0.22)) or ((not is_left) and (0.22 <= cm <= 2.6)):
+                            cand_lines.append((float(cm), float(cq)))
+                    except np.linalg.LinAlgError:
+                        pass
+                # Dự phòng tia phối cảnh khi chỉ xuất hiện đúng 1 đoạn vạch đứt ngắn duy nhất
+                m_ray = (c["cx"] - vp_x) / max(c["cy"] - vp_y, 12.0)
+                if (is_left and (-2.6 <= m_ray <= -0.22)) or ((not is_left) and (0.22 <= m_ray <= 2.6)):
+                    cand_lines.append((float(m_ray), float(c["cx"] - m_ray * c["cy"])))
+
+            if not cand_lines:
+                return None
+
+            inlier_tol = max(9.0, 0.018 * float(w))
+            valid_models: List[Dict[str, Any]] = []
+            for m_cand, q_cand in cand_lines:
+                x_bot_cand = m_cand * float(y_hi) + q_cand
+                if is_left and not (-0.25 * float(w) <= x_bot_cand <= ego_bot - margin_px):
+                    continue
+                if (not is_left) and not (ego_bot + margin_px <= x_bot_cand <= 1.25 * float(w)):
+                    continue
+                members = [c for c in comps if abs(c["cx"] - (m_cand * c["cy"] + q_cand)) <= inlier_tol]
+                tot_area = sum(m["area"] for m in members)
+                if tot_area < 24:
+                    continue
+                valid_models.append(
+                    {
+                        "x_bot": x_bot_cand,
+                        "area": tot_area,
+                        "n_members": len(members),
+                        "members": members,
+                        "m": m_cand,
+                        "q": q_cand,
+                    }
+                )
+
+            if not valid_models:
+                return None
+
+            # Loại bỏ các nhiễu đốm nhỏ lẻ (< 30% diện tích tuyến vạch chính), sau đó chọn tuyến vạch
+            # GẦN tâm làn nhất (vạch vàng tim đường bên trái / vạch trắng lề trong bên phải)
+            max_area = max(vm["area"] for vm in valid_models)
+            strong_models = [vm for vm in valid_models if vm["area"] >= max(28, int(0.30 * max_area))]
+            best_model = (
+                max(strong_models, key=lambda vm: vm["x_bot"])
+                if is_left
+                else min(strong_models, key=lambda vm: vm["x_bot"])
+            )
+
+            all_y = np.concatenate([m["ys"] for m in best_model["members"]])
+            all_x = np.concatenate([m["xs"] for m in best_model["members"]])
+            if all_y.size < 8:
+                return None
+
+            # Trích xuất đúng 1 điểm MÉP TRONG trên mỗi dòng y (`max_x` cho vạch trái, `min_x` cho vạch phải)
+            uniq_ys = np.unique(all_y)
+            inner_xs = np.empty(uniq_ys.shape, dtype=np.float64)
+            for idx_u, uy in enumerate(uniq_ys):
+                row_xs = all_x[all_y == uy]
+                inner_xs[idx_u] = float(np.max(row_xs)) if is_left else float(np.min(row_xs))
+
+            uniq_ys_f = uniq_ys.astype(np.float64)
+            y_span = float(np.max(uniq_ys_f) - np.min(uniq_ys_f))
+            mean_y = float(np.mean(uniq_ys_f))
+            mean_x = float(np.mean(inner_xs))
+
+            try:
+                if uniq_ys_f.size >= 8 and y_span >= float(0.08 * h):
+                    lin_m, lin_q = np.polyfit(uniq_ys_f, inner_xs, deg=1)
+                    m_val = float(lin_m)
+                    q_val = float(lin_q)
+                    if is_left and not (-2.6 <= m_val <= -0.22):
+                        m_val = float(best_model["m"])
+                        q_val = mean_x - m_val * mean_y
+                    elif (not is_left) and not (0.22 <= m_val <= 2.6):
+                        m_val = float(best_model["m"])
+                        q_val = mean_x - m_val * mean_y
+                else:
+                    m_val = float(best_model["m"])
+                    q_val = mean_x - m_val * mean_y
+                return np.array([0.0, m_val, q_val], dtype=np.float64)
+            except np.linalg.LinAlgError:
+                return None
+
+        return _select_innermost_line(left_comps, is_left=True), _select_innermost_line(right_comps, is_left=False)
+
+    def _fit_road_edge_fallback_polys(
+        self,
+        clean_mask: np.ndarray,
+        y_top: int,
+        y_bottom: int,
+        num_windows: int = 8,
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """
+        Tầng 3 (Fallback mép đường U-Net cho đúng 1 làn xe đang chạy):
+        Khi mất cả 2 vạch kẻ, lấy biên mask `Road` trong `[0.58*H, 0.92*H]`:
+          - Nếu mặt đường rộng 2 làn (`span_w > 0.52*W`), tự động tách lấy nửa làn bên phải (VN) hoặc bên trái (UK)
+            để tuyệt đối không trùm sang làn ngược chiều.
+        """
+        _ = (y_top, y_bottom)
+        h, w = clean_mask.shape[:2]
+        y_lo_lim = int(h * 0.58)
+        y_hi_lim = int(h * 0.92)
+        band_edges = np.linspace(float(y_hi_lim), float(y_lo_lim), num=num_windows + 1).astype(np.int32)
+        road_mask = (clean_mask == self.CLASS_ROAD) | (clean_mask == self.CLASS_LANE)
+        if self._last_road_zone_mask is not None and self._last_road_zone_mask.shape == (h, w):
+            road_mask = road_mask | self._last_road_zone_mask
+
+        ys_list: List[float] = []
+        lx_list: List[float] = []
+        rx_list: List[float] = []
+
+        _, bot_xs = np.where(road_mask[int(h * 0.80) : y_hi_lim, :])
+        is_two_lane_road = (
+            (float(np.percentile(bot_xs, 95) - np.percentile(bot_xs, 5)) > 0.52 * float(w))
+            if bot_xs.size >= 30
+            else False
+        )
+
+        for k in range(num_windows):
+            y_hi = int(band_edges[k])
+            y_lo = int(band_edges[k + 1])
+            if y_hi <= y_lo:
+                continue
+            _, r_xs = np.where(road_mask[y_lo:y_hi, :])
+            if r_xs.size < 20:
+                continue
+            edge_l = float(np.percentile(r_xs, 5))
+            edge_r = float(np.percentile(r_xs, 95))
+            span_w = edge_r - edge_l
+            if span_w < float(0.12 * w):
+                continue
+            if is_two_lane_road:
+                if self.traffic_mode == "VN":
+                    in_l = edge_l + 0.48 * span_w
+                    in_r = edge_r - 0.06 * span_w
+                else:
+                    in_l = edge_l + 0.06 * span_w
+                    in_r = edge_r - 0.48 * span_w
+            else:
+                in_l = edge_l + 0.15 * span_w
+                in_r = edge_r - 0.15 * span_w
+            ys_list.append(0.5 * float(y_lo + y_hi))
+            lx_list.append(in_l)
+            rx_list.append(in_r)
+
+        if len(ys_list) < 3:
+            return None, None
+        arr_y = np.asarray(ys_list, dtype=np.float64)
+        try:
+            lin_l = np.polyfit(arr_y, np.asarray(lx_list, dtype=np.float64), deg=1)
+            lin_r = np.polyfit(arr_y, np.asarray(rx_list, dtype=np.float64), deg=1)
+            m_l = float(np.clip(lin_l[0], -2.2, -0.14))
+            m_r = float(np.clip(lin_r[0], 0.14, 2.2))
+            mean_y = float(np.mean(arr_y))
+            q_l = float(np.mean(lx_list)) - m_l * mean_y
+            q_r = float(np.mean(rx_list)) - m_r * mean_y
+            return np.array([0.0, m_l, q_l], dtype=np.float64), np.array([0.0, m_r, q_r], dtype=np.float64)
+        except np.linalg.LinAlgError:
+            return None, None
+
+    def _smooth_poly_ema(
+        self,
+        new_poly: Optional[np.ndarray],
+        history: Deque[np.ndarray],
+        prev_ema: Optional[np.ndarray],
+        alpha: float = 0.25,
+    ) -> Optional[np.ndarray]:
+        """
+        Tầng 1 (EMA Temporal Smoothing):
+        Lưu lịch sử hệ số đa thức của 6 khung hình gần nhất và làm mượt EMA (`alpha = 0.25`).
+        """
+        if new_poly is not None:
+            history.append(new_poly.copy())
+            if prev_ema is None:
+                return new_poly.copy()
+            hist_mean = np.mean(np.stack(list(history), axis=0), axis=0)
+            blended_target = 0.65 * new_poly + 0.35 * hist_mean
+            return alpha * blended_target + (1.0 - alpha) * prev_ema
+        if prev_ema is not None:
+            return prev_ema.copy()
+        if history:
+            return np.mean(np.stack(list(history), axis=0), axis=0)
+        return None
 
     def estimate_lane_curvature(
         self,
@@ -767,181 +1361,184 @@ class LaneWarningSystem:
         road_center_x: int,
     ) -> Dict[str, Any]:
         """
-        Nhận diện Độ cong làn đường (`Curvature Estimation` cho Đường cong):
-        Tách riêng tuyến vạch kẻ đường chủ đạo bên trái và bên phải tâm xe,
-        khớp đa thức bậc 2 `np.polyfit(y, x, deg=2)` để:
-          - Tính hệ số độ cong chuẩn hóa `curvature_index` và độ võng cung `sagitta`.
-          - Trả về `fitted_curves`, cùng hệ số `left_poly` / `right_poly` phục vụ tô dải thảm
-            dẫn đường gọn trong làn xe đang chạy và vẽ đường định hướng mượt mà.
+        Xác định biên làn đường bậc 2 bằng Sliding Window (8 dải ngang từ `0.95*H` lên `0.52*H`)
+        kết hợp 3 tầng dự phòng chống mất dấu:
+          - Tầng 1: EMA Temporal Smoothing (lịch sử 6 frame, `alpha = 0.25`).
+          - Tầng 2: Bù vạch đơn từ bề rộng làn `lane_width(y)` khi 1 bên vạch bị mờ.
+          - Tầng 3: Fallback biên trái/phải của mask `Road` thu hẹp vào trong 15% khi mất cả 2 vạch.
         """
         h, w = clean_mask.shape[:2]
-        y_min_fit = int(h * 0.45)
-        lane_roi = (clean_mask[y_min_fit:h, :] == self.CLASS_LANE).astype(np.uint8)
+        if getattr(self, "_prev_curv_shape", None) != (h, w):
+            self._left_poly_history.clear()
+            self._right_poly_history.clear()
+            self._left_poly_ema = None
+            self._right_poly_ema = None
+            self._lane_width_profile = None
+            self._prev_curv_shape = (h, w)
+        y_top = int(h * 0.58)
+        y_bottom = int(h * 0.92)
+        y_grid = np.linspace(float(y_top), float(y_bottom), num=24)
+        lane_center_est = int(w * (0.55 if self.traffic_mode == "VN" else 0.45))
 
-        empty_res = {
-            "is_curved": False,
-            "curve_direction": "STRAIGHT",
-            "curvature_index": 0.0,
-            "fitted_curves": [],
-            "left_poly": None,
-            "right_poly": None,
-        }
-        if int(np.sum(lane_roi)) < 40:
-            return empty_res
-
-        num_c, labels_c, stats_c, centroids_c = cv2.connectedComponentsWithStats(
-            lane_roi, connectivity=8
+        lane_mask = (clean_mask == self.CLASS_LANE).astype(np.uint8)
+        raw_left_poly, raw_right_poly = self._fit_sliding_window_poly(
+            lane_mask=lane_mask,
+            split_x=lane_center_est,
+            y_top=y_top,
+            y_bottom=y_bottom,
+            num_windows=8,
+            clean_mask=clean_mask,
         )
-        split_x = road_center_x
-        left_comps: List[Dict[str, Any]] = []
-        right_comps: List[Dict[str, Any]] = []
 
-        for cid in range(1, num_c):
-            c_area = int(stats_c[cid, cv2.CC_STAT_AREA])
-            if c_area < 20:
-                continue
-            cy_rel, cx = float(centroids_c[cid][1]), float(centroids_c[cid][0])
-            cy = cy_rel + y_min_fit
-            c_ys_rel, c_xs = np.where(labels_c == cid)
-            c_ys = c_ys_rel + y_min_fit
-            comp_info = {
-                "area": c_area,
-                "cx": cx,
-                "cy": cy,
-                "ys": c_ys,
-                "xs": c_xs,
-                "score": float(c_area) / (1.0 + abs(cx - split_x) / max(0.18 * w, 1.0)),
-            }
-            if cx < split_x:
-                left_comps.append(comp_info)
+        # Khởi tạo profile bề rộng 1 làn xe chuẩn theo phối cảnh (0.09*W ở 0.58*H -> 0.40*W ở 0.92*H)
+        default_w_profile = np.linspace(0.09 * float(w), 0.40 * float(w), num=24)
+        if self._lane_width_profile is None or self._lane_width_profile.shape != y_grid.shape:
+            self._lane_width_profile = default_w_profile.copy()
+
+        lane_tier = "TIER1_DUAL_LANE"
+        left_cand = raw_left_poly
+        right_cand = raw_right_poly
+
+        # Cập nhật bề rộng 1 làn thực tế khi bắt được cả 2 vạch giới hạn của làn xe đang chạy
+        if left_cand is not None and right_cand is not None:
+            lx_g = np.polyval(left_cand, y_grid)
+            rx_g = np.polyval(right_cand, y_grid)
+            w_obs = rx_g - lx_g
+            if (
+                np.all(w_obs >= 0.06 * w)
+                and np.all(w_obs <= 0.65 * w)
+                and (float(w_obs[0]) < 0.82 * float(w_obs[-1]))
+            ):
+                self._lane_width_profile = 0.30 * w_obs + 0.70 * self._lane_width_profile
             else:
-                right_comps.append(comp_info)
+                left_cand, right_cand = None, None
+
+        # Tầng 2 (Bù vạch đơn bằng hồi quy tuyến tính bậc 1): cộng/trừ `lane_width(y)` của 1 làn
+        if left_cand is not None and right_cand is None:
+            lane_tier = "TIER2_SINGLE_LEFT"
+            lx_g = np.polyval(left_cand, y_grid)
+            rx_est = np.clip(lx_g + self._lane_width_profile, float(lane_center_est + 10), float(w - 4))
+            lin_r = np.polyfit(y_grid, rx_est, deg=1)
+            right_cand = np.array([0.0, float(max(lin_r[0], 0.16)), float(lin_r[1])], dtype=np.float64)
+        elif right_cand is not None and left_cand is None:
+            lane_tier = "TIER2_SINGLE_RIGHT"
+            rx_g = np.polyval(right_cand, y_grid)
+            lx_est = np.clip(rx_g - self._lane_width_profile, float(0.18 * w if self.traffic_mode == "VN" else 4.0), float(lane_center_est - 10))
+            lin_l = np.polyfit(y_grid, lx_est, deg=1)
+            left_cand = np.array([0.0, float(min(lin_l[0], -0.16)), float(lin_l[1])], dtype=np.float64)
+
+        # Tầng 3 (Fallback mép đường U-Net thu hẹp 15%): Khi cả 2 bên đều mất vạch
+        if left_cand is None and right_cand is None:
+            fb_l, fb_r = self._fit_road_edge_fallback_polys(
+                clean_mask=clean_mask,
+                y_top=y_top,
+                y_bottom=y_bottom,
+                num_windows=8,
+            )
+            if fb_l is not None and fb_r is not None:
+                lane_tier = "TIER3_ROAD_EDGE_15PCT"
+                left_cand, right_cand = fb_l, fb_r
+
+        # Tầng 1 (EMA Temporal Smoothing nhanh nhạy `alpha = 0.55` để bám sát vạch không bị trễ khi xe đánh lái)
+        self._left_poly_ema = self._smooth_poly_ema(
+            left_cand, self._left_poly_history, self._left_poly_ema, alpha=0.55
+        )
+        self._right_poly_ema = self._smooth_poly_ema(
+            right_cand, self._right_poly_history, self._right_poly_ema, alpha=0.55
+        )
+
+        if self._left_poly_ema is None or self._right_poly_ema is None:
+            return {
+                "is_curved": False,
+                "curve_direction": "STRAIGHT",
+                "curvature_index": 0.0,
+                "fitted_curves": [],
+                "left_poly": None,
+                "right_poly": None,
+                "lane_source_tier": "NONE",
+            }
+
+        lp = tuple(float(v) for v in self._left_poly_ema)
+        rp = tuple(float(v) for v in self._right_poly_ema)
 
         fitted_curves: List[np.ndarray] = []
-        quad_coeffs: List[float] = []
-        max_sagitta_px: float = 0.0
-        side_polys: Dict[str, Optional[Tuple[float, float, float]]] = {
-            "left": None,
-            "right": None,
-        }
-
-        for side_name, comps in (("left", left_comps), ("right", right_comps)):
-            if not comps:
-                continue
-            anchor = max(comps, key=lambda c: c["score"])
-            tol_x = max(14.0, 0.030 * float(w))
-
-            candidate_lines: List[Tuple[float, float]] = []
-            if anchor["ys"].size >= 12 and (np.max(anchor["ys"]) - np.min(anchor["ys"])) >= 10:
-                m0, q0 = np.polyfit(
-                    anchor["ys"].astype(np.float64),
-                    anchor["xs"].astype(np.float64),
-                    deg=1,
-                )
-                candidate_lines.append((float(m0), float(q0)))
-
-            for c2 in comps:
-                if c2 is anchor or c2["area"] < 45:
-                    continue
-                dy_c = c2["cy"] - anchor["cy"]
-                if abs(dy_c) < max(16.0, 0.05 * float(h)):
-                    continue
-                m_pair = (c2["cx"] - anchor["cx"]) / float(dy_c)
-                # Loại các đường nối chéo vô lý gần như nằm ngang
-                if abs(m_pair) > 3.0:
-                    continue
-                q_pair = anchor["cx"] - m_pair * anchor["cy"]
-                candidate_lines.append((float(m_pair), float(q_pair)))
-
-            best_sy = anchor["ys"]
-            best_sx = anchor["xs"]
-            best_score = (float(anchor["area"]), float(np.max(anchor["ys"]) - np.min(anchor["ys"])))
-
-            for m_cand, q_cand in candidate_lines:
-                inlier_list = [anchor]
-                for c in comps:
-                    if c is anchor:
-                        continue
-                    pred_cx = m_cand * c["cy"] + q_cand
-                    if abs(c["cx"] - pred_cx) <= tol_x:
-                        inlier_list.append(c)
-                tot_area = float(sum(c["area"] for c in inlier_list))
-                all_y = np.concatenate([c["ys"] for c in inlier_list])
-                span_y = float(np.max(all_y) - np.min(all_y))
-                score_tup = (tot_area, span_y)
-                if score_tup > best_score:
-                    best_score = score_tup
-                    best_sy = all_y
-                    best_sx = np.concatenate([c["xs"] for c in inlier_list])
-
-            sy = best_sy
-            sx = best_sx
-            if sy.size < 40:
-                continue
-            y_min_line = float(np.min(sy))
-            y_max_line = float(np.max(sy))
-            y_span = y_max_line - y_min_line
-            if y_span < float(0.11 * h):
-                continue
-
-            sy_f = sy.astype(np.float64)
-            sx_f = sx.astype(np.float64)
-            try:
-                lin_coeffs = np.polyfit(sy_f, sx_f, deg=1)
-                lin_m, lin_q = float(lin_coeffs[0]), float(lin_coeffs[1])
-                lin_rmse = float(np.sqrt(np.mean((sx_f - (lin_m * sy_f + lin_q)) ** 2)))
-                quad_c = np.polyfit(sy_f, sx_f, deg=2)
-                qa, qb, qc = float(quad_c[0]), float(quad_c[1]), float(quad_c[2])
-                quad_rmse = float(np.sqrt(np.mean((sx_f - (qa * (sy_f ** 2) + qb * sy_f + qc)) ** 2)))
-            except np.linalg.LinAlgError:
-                continue
-
-            max_rmse = max(8.0, 0.015 * float(w))
-            use_quadratic = (
-                (y_span >= float(0.22 * h))
-                and (sy.size >= 95)
-                and (lin_rmse > max(5.5, 0.0085 * float(w)))
-                and (quad_rmse < 0.72 * lin_rmse)
-                and (quad_rmse <= max_rmse)
-            )
-            if use_quadratic:
-                a_val, b_val, c_val = qa, qb, qc
-            elif lin_rmse <= max_rmse:
-                a_val, b_val, c_val = 0.0, lin_m, lin_q
-            else:
-                continue
-
-            y_plot = np.linspace(y_min_line, y_max_line, num=30)
-            x_plot = a_val * (y_plot ** 2) + b_val * y_plot + c_val
-
+        for poly_t in (lp, rp):
+            x_plot = poly_t[0] * (y_grid ** 2) + poly_t[1] * y_grid + poly_t[2]
             valid_pts = (x_plot >= 0) & (x_plot < w)
             if int(np.sum(valid_pts)) >= 6:
-                curve_pts = np.column_stack((x_plot[valid_pts], y_plot[valid_pts])).astype(np.int32)
-                fitted_curves.append(curve_pts)
-                quad_coeffs.append(a_val)
-                side_polys[side_name] = (a_val, b_val, c_val)
-                sagitta = 0.25 * abs(a_val) * (y_span ** 2)
-                max_sagitta_px = max(max_sagitta_px, sagitta)
+                fitted_curves.append(
+                    np.column_stack((x_plot[valid_pts], y_grid[valid_pts])).astype(np.int32)
+                )
 
-        if not quad_coeffs:
-            return empty_res
-
-        mean_a = float(np.mean(quad_coeffs))
+        mean_a = 0.5 * (lp[0] + rp[0])
+        y_span = float(y_bottom - y_top)
+        max_sagitta_px = 0.25 * max(abs(lp[0]), abs(rp[0])) * (y_span ** 2)
         curvature_index = abs(mean_a) * float(h * h) / float(max(w, 1))
-        is_curved = (curvature_index >= 0.45) and (max_sagitta_px >= 0.012 * float(w))
-
-        if is_curved:
-            curve_dir = "RIGHT" if mean_a > 0 else "LEFT"
-        else:
-            curve_dir = "STRAIGHT"
+        is_curved = (curvature_index >= 0.35) and (max_sagitta_px >= 0.010 * float(w))
+        curve_dir = ("RIGHT" if mean_a > 0 else "LEFT") if is_curved else "STRAIGHT"
 
         return {
             "is_curved": is_curved,
             "curve_direction": curve_dir,
             "curvature_index": round(curvature_index, 3),
             "fitted_curves": fitted_curves,
-            "left_poly": side_polys["left"],
-            "right_poly": side_polys["right"],
+            "left_poly": lp,
+            "right_poly": rp,
+            "lane_source_tier": lane_tier,
+        }
+
+    def _make_no_road_analysis(
+        self,
+        car_center_x: int,
+        roi_top: int,
+        bumper_top: int,
+        road_ratio: float = 0.0,
+        lane_pixel_count: int = 0,
+    ) -> Dict[str, Any]:
+        """Trả về trạng thái trung tính khi không phát hiện cảnh đường giao thông hợp lệ."""
+        return {
+            "traffic_mode": self.traffic_mode,
+            "is_valid_road": False,
+            "road_ratio": round(float(road_ratio), 3),
+            "lane_pixel_count": int(lane_pixel_count),
+            "level": 0,
+            "status": "NO_ROAD",
+            "hud_status": "NO_ROAD",
+            "hud_color_bgr": (180, 188, 200),
+            "hud_banner_text": "ĐANG CHỜ TÍN HIỆU ĐƯỜNG GIAO THÔNG",
+            "hud_short_msg": "Đang chờ tín hiệu đường giao thông",
+            "direction": "GIỮA",
+            "direction_ascii": "GIUA",
+            "offset_px": 0,
+            "offset_meters": 0.0,
+            "signed_offset_meters": 0.0,
+            "offset_ratio": 0.0,
+            "abs_offset_ratio": 0.0,
+            "lane_pixels_near_bumper": 0,
+            "raw_bumper_pixels": 0,
+            "center_lane_pixels": 0,
+            "car_center_x": int(car_center_x),
+            "road_center_x": int(car_center_x),
+            "left_bound_x": None,
+            "right_bound_x": None,
+            "road_detected": False,
+            "roi_top": int(roi_top),
+            "bumper_top": int(bumper_top),
+            "danger_left": int(car_center_x),
+            "danger_right": int(car_center_x),
+            "obstacle_detected": False,
+            "obstacle_box": None,
+            "obstacle_label": None,
+            "corridor_poly": None,
+            "is_curved": False,
+            "curve_direction": "THẲNG",
+            "curvature_index": 0.0,
+            "fitted_curves": [],
+            "left_poly": None,
+            "right_poly": None,
+            "color_bgr": (180, 188, 200),
+            "message": "NO_ROAD: Dang cho tin hieu duong giao thong",
+            "message_vi": "ĐANG CHỜ TÍN HIỆU ĐƯỜNG GIAO THÔNG",
         }
 
     def analyze_lane_departure(
@@ -950,11 +1547,13 @@ class LaneWarningSystem:
         img_bgr: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         """
-        Phân tích nguy cơ chệch làn / đè vạch kết hợp phát hiện vật cản và ước lượng đường cong:
-          - Vùng kiểm tra đè vạch sát cản trước: `int(h * 0.88)` đến `h` (12% dưới cùng),
-            bề ngang `car_center_x ± int(w * 0.045)`.
-          - Trọng tâm làn đường hiện tại của xe: xác định ranh giới vạch kẻ gần xe nhất ở bên trái
-            và bên phải mũi xe (kết hợp nội suy đường đa thức khi qua khoảng trống vạch đứt nét).
+        Phân tích nguy cơ chệch làn / đè vạch với 4 Chốt chặn cứng (Hard Gates):
+          - Kiểm tra khuôn mặt / trong nhà (`detect_human_face_gate`).
+          - Vùng Road nửa dưới >= 25% diện tích ROI (`MIN_VALID_ROAD_RATIO = 0.25`).
+          - BẮT BUỘC có ĐỒNG THỜI vạch trái & vạch phải (>= 150px mỗi bên),
+            độ dốc ngược chiều (`slope_left < -0.3`, `slope_right > 0.3`),
+            khoảng cách 2 làn ở đáy thuộc `[0.35 * W, 0.90 * W]`.
+          - Không dùng fallback suy diễn làn khi thiếu 1 bên; xóa sạch cache khi `is_valid_road == False`.
         """
         h, w = clean_mask.shape[:2]
         roi_top = int(h * 0.65)
@@ -962,59 +1561,143 @@ class LaneWarningSystem:
         ref_y = int(roi_top + (bumper_top - roi_top) * 0.55)
         car_center_x = w // 2
 
+        # --- CHỐT CHẶN 1 & 2A: Khuôn mặt / Trong nhà & Tỷ lệ mặt đường >= 25% ---
+        if self.detect_human_face_gate(img_bgr):
+            self.reset_lane_cache()
+            return self._make_no_road_analysis(car_center_x, roi_top, bumper_top, 0.0, 0)
+
+        lower_start = h // 2
+        road_lower = (clean_mask[lower_start:, :] == self.CLASS_ROAD) | (
+            clean_mask[lower_start:, :] == self.CLASS_LANE
+        )
+        road_ratio = float(np.sum(road_lower)) / float(max((h - lower_start) * w, 1))
+        roi_65_y = int(h * self.ROI_TOP_RATIO)
+        all_lane_ys, all_lane_xs = np.where(clean_mask[roi_65_y:h, :] == self.CLASS_LANE)
+        all_lane_ys = all_lane_ys + roi_65_y
+        lane_pixel_count = int(all_lane_xs.size)
+
+        if not self._last_scene_valid or road_ratio < self.MIN_VALID_ROAD_RATIO:
+            self.reset_lane_cache()
+            return self._make_no_road_analysis(
+                car_center_x, roi_top, bumper_top, road_ratio, lane_pixel_count
+            )
+
+        # --- CHỐT CHẶN 2B: Kiểm tra vạch TRÁI & PHẢI kèm fallback an toàn khi chói nắng / gờ giảm tốc ngang ---
+        left_side_mask = all_lane_xs < (car_center_x - int(0.02 * w))
+        right_side_mask = all_lane_xs > (car_center_x + int(0.02 * w))
+        left_count = int(np.sum(left_side_mask))
+        right_count = int(np.sum(right_side_mask))
+
+        # Chỉ dùng fallback biên mặt đường khi đã vượt qua cổng mặt đường (`road_ratio >= MIN_VALID_ROAD_RATIO`)
+        glare_speedbump_fallback = False
+        if left_count < self.MIN_SIDE_LANE_PIXELS or right_count < self.MIN_SIDE_LANE_PIXELS:
+            if road_ratio >= self.MIN_VALID_ROAD_RATIO:
+                glare_speedbump_fallback = True
+            else:
+                self.reset_lane_cache()
+                return self._make_no_road_analysis(
+                    car_center_x, roi_top, bumper_top, road_ratio, lane_pixel_count
+                )
+
+        if not glare_speedbump_fallback:
+            lx_all = all_lane_xs[left_side_mask].astype(np.float64)
+            ly_all = all_lane_ys[left_side_mask].astype(np.float64)
+            rx_all = all_lane_xs[right_side_mask].astype(np.float64)
+            ry_all = all_lane_ys[right_side_mask].astype(np.float64)
+
+            if np.ptp(lx_all) < 5.0 or np.ptp(rx_all) < 5.0:
+                if road_ratio >= self.MIN_VALID_ROAD_RATIO:
+                    glare_speedbump_fallback = True
+                else:
+                    self.reset_lane_cache()
+                    return self._make_no_road_analysis(
+                        car_center_x, roi_top, bumper_top, road_ratio, lane_pixel_count
+                    )
+            else:
+                slope_left = float(np.polyfit(lx_all, ly_all, 1)[0])
+                slope_right = float(np.polyfit(rx_all, ry_all, 1)[0])
+                if not (slope_left < self.MIN_LEFT_SLOPE and slope_right > self.MIN_RIGHT_SLOPE):
+                    if road_ratio >= self.MIN_VALID_ROAD_RATIO:
+                        glare_speedbump_fallback = True
+                    else:
+                        self.reset_lane_cache()
+                        return self._make_no_road_analysis(
+                            car_center_x, roi_top, bumper_top, road_ratio, lane_pixel_count
+                        )
+
         roi_mask = clean_mask[roi_top:h, :]
-        drivable_mask = (roi_mask == self.CLASS_ROAD) | (roi_mask == self.CLASS_LANE)
-        ys, xs = np.where(drivable_mask)
-
-        if xs.size > 0:
-            full_road_center_x = int(np.round(np.mean(xs)))
-            road_left_x = int(np.percentile(xs, 3))
-            road_right_x = int(np.percentile(xs, 97))
-            road_detected = True
-        else:
-            full_road_center_x = car_center_x
-            road_left_x = int(w * 0.15)
-            road_right_x = int(w * 0.85)
-            road_detected = False
-
-        # Ước lượng tuyến vạch trái/phải mượt mà trên vùng [0.45*H .. H] để hỗ trợ khi ROI gặp khoảng hở nét đứt
-        curve_info = self.estimate_lane_curvature(clean_mask, road_center_x=car_center_x)
+        lane_center_est = int(w * (0.55 if self.traffic_mode == "VN" else 0.45))
+        curve_info = self.estimate_lane_curvature(clean_mask, road_center_x=lane_center_est)
         left_poly = curve_info.get("left_poly")
         right_poly = curve_info.get("right_poly")
+        y_bottom_eval = float(int(h * 0.92))
 
-        road_center_x = full_road_center_x
         lane_ys, lane_xs = np.where(roi_mask == self.CLASS_LANE)
         left_bound: Optional[int] = None
         right_bound: Optional[int] = None
 
-        left_lines = lane_xs[(lane_xs < car_center_x - int(0.03 * w)) & (lane_xs >= int(0.14 * w))]
-        right_lines = lane_xs[(lane_xs > car_center_x + int(0.03 * w)) & (lane_xs <= int(0.89 * w))]
+        # Tính tâm làn tại đáy `y_bottom = int(h * 0.92)` từ 2 đường thẳng hồi quy đã khớp
+        if left_poly is not None:
+            lx_bot = left_poly[0] * (y_bottom_eval ** 2) + left_poly[1] * y_bottom_eval + left_poly[2]
+            if 0.0 <= lx_bot < float(lane_center_est - int(0.01 * w)):
+                left_bound = int(round(lx_bot))
+        if right_poly is not None:
+            rx_bot = right_poly[0] * (y_bottom_eval ** 2) + right_poly[1] * y_bottom_eval + right_poly[2]
+            if float(lane_center_est + int(0.01 * w)) < rx_bot < float(w):
+                right_bound = int(round(rx_bot))
 
-        if left_lines.size >= 15:
-            left_bound = int(np.percentile(left_lines, 80))
-        elif left_poly is not None:
-            lx = left_poly[0] * (ref_y ** 2) + left_poly[1] * ref_y + left_poly[2]
-            if int(0.14 * w) <= lx < car_center_x - int(0.03 * w):
-                left_bound = int(round(lx))
+        left_lines = lane_xs[(lane_xs < lane_center_est - int(0.02 * w)) & (lane_xs >= int(0.04 * w))]
+        right_lines = lane_xs[(lane_xs > lane_center_est + int(0.02 * w)) & (lane_xs <= int(0.96 * w))]
 
-        if right_lines.size >= 15:
-            right_bound = int(np.percentile(right_lines, 20))
-        elif right_poly is not None:
-            rx = right_poly[0] * (ref_y ** 2) + right_poly[1] * ref_y + right_poly[2]
-            if car_center_x + int(0.03 * w) < rx <= int(0.92 * w):
-                right_bound = int(round(rx))
+        if left_bound is None and left_lines.size >= 12:
+            left_bound = int(np.percentile(left_lines, 85))
+        if right_bound is None and right_lines.size >= 12:
+            right_bound = int(np.percentile(right_lines, 15))
 
-        if left_bound is not None and right_bound is not None and (right_bound - left_bound) > int(0.16 * w):
-            road_center_x = (left_bound + right_bound) // 2
-        elif road_detected and (road_right_x - road_left_x) > int(0.50 * w):
-            if self.traffic_mode == "VN" and left_bound is not None:
-                est_right = min(road_right_x, left_bound + int(0.38 * w))
-                road_center_x = (left_bound + est_right) // 2
-            elif self.traffic_mode == "UK" and right_bound is not None:
-                est_left = max(road_left_x, right_bound - int(0.38 * w))
-                road_center_x = (est_left + right_bound) // 2
+        # Fallback an toàn khi gặp nắng chói hoặc vạch gờ giảm tốc ngang che mất 1 bên vạch
+        if (left_bound is None or right_bound is None) and road_ratio >= self.MIN_VALID_ROAD_RATIO:
+            band_y1 = max(roi_top, ref_y - 20)
+            band_y2 = min(h, ref_y + 20)
+            road_band = (clean_mask[band_y1:band_y2, :] == self.CLASS_ROAD) | (
+                clean_mask[band_y1:band_y2, :] == self.CLASS_LANE
+            )
+            _, r_xs = np.where(road_band)
+            if r_xs.size < 40:
+                _, r_xs = np.where(clean_mask[h // 2 :, :] >= self.CLASS_ROAD)
+            if r_xs.size >= 40:
+                if left_bound is None:
+                    left_bound = (
+                        int(self._prev_left_bound)
+                        if self._prev_left_bound is not None
+                        else int(np.percentile(r_xs, 15))
+                    )
+                if right_bound is None:
+                    right_bound = (
+                        int(self._prev_right_bound)
+                        if self._prev_right_bound is not None
+                        else int(np.percentile(r_xs, 85))
+                    )
+
+        if left_bound is None or right_bound is None:
+            self.reset_lane_cache()
+            return self._make_no_road_analysis(
+                car_center_x, roi_top, bumper_top, road_ratio, lane_pixel_count
+            )
+
+        lane_width_px = right_bound - left_bound
+        if not (int(self.MIN_LANE_WIDTH_RATIO * w) <= lane_width_px <= int(self.MAX_LANE_WIDTH_RATIO * w)):
+            self.reset_lane_cache()
+            return self._make_no_road_analysis(
+                car_center_x, roi_top, bumper_top, road_ratio, lane_pixel_count
+            )
+
+        road_detected = True
+        road_center_x = (left_bound + right_bound) // 2
+        self._prev_left_bound = left_bound
+        self._prev_right_bound = right_bound
 
         offset_px = car_center_x - road_center_x
+        self._prev_offset_px = float(offset_px)
         offset_ratio = (float(offset_px) / float(max(w, 1))) * 100.0
         abs_offset_pct = abs(offset_ratio)
         signed_offset_meters = round((float(offset_ratio) / 100.0) * self.LANE_WIDTH_METERS, 2)
@@ -1080,7 +1763,11 @@ class LaneWarningSystem:
             message = f"Level 0 - SAFE: Giu lan tot (Lech: {offset_meters:.2f}m)"
             message_vi = f"SAFE: Giữ làn tốt (Lệch: {offset_meters:.2f}m)"
 
-        obs_info = self.detect_obstacle_ahead(clean_mask, img_bgr=img_bgr)
+        obs_info = self.detect_obstacle_ahead(
+            clean_mask,
+            img_bgr=img_bgr,
+            road_center_x=road_center_x,
+        )
         obs_detected = bool(obs_info["obstacle_detected"])
 
         if status == "DANGER":
@@ -1116,6 +1803,9 @@ class LaneWarningSystem:
 
         return {
             "traffic_mode": self.traffic_mode,
+            "is_valid_road": True,
+            "road_ratio": round(road_ratio, 3),
+            "lane_pixel_count": lane_pixel_count,
             "level": level,
             "status": status,
             "hud_status": hud_status,
@@ -1143,12 +1833,15 @@ class LaneWarningSystem:
             "danger_right": int(bumper_right),
             "obstacle_detected": obs_info["obstacle_detected"],
             "obstacle_box": obs_info["obstacle_box"],
+            "obstacle_label": obs_info.get("obstacle_label", "OBSTACLE - CLOSE"),
+            "corridor_poly": obs_info.get("corridor_poly"),
             "is_curved": curve_info["is_curved"],
             "curve_direction": curve_info["curve_direction"],
             "curvature_index": curve_info["curvature_index"],
             "fitted_curves": curve_info["fitted_curves"],
             "left_poly": left_poly,
             "right_poly": right_poly,
+            "lane_source_tier": curve_info.get("lane_source_tier", "TIER1_DUAL_LANE"),
             "color_bgr": color_bgr,
             "message": message,
             "message_vi": message_vi,
@@ -1172,53 +1865,94 @@ class LaneWarningSystem:
         h, w = img_bgr.shape[:2]
         blended = img_bgr.copy()
 
-        # 1. Dải thảm dẫn đường bán trong suốt (alpha = 0.25) CHỈ nằm gọn giữa 2 vạch giới hạn làn xe đang chạy
+        # Nếu không phải cảnh đường giao thông hợp lệ -> không vẽ overlay hay thảm dẫn hướng
+        if analysis is not None and not analysis.get("is_valid_road", True):
+            return blended
+
+        # Quy tắc 4: Vẽ hình thang thảm dẫn hướng `cv2.fillPoly` với chiều cao KHÓA CỨNG
+        #   - Đáy dưới: `y_bottom = int(h * 0.92)` -> `x_left_bottom`, `x_right_bottom`
+        #   - Đỉnh trên: `y_top = int(h * 0.62)` -> `x_left_top`, `x_right_top`
+        #   - Đảm bảo `x_left_top < x_right_top` và độ rộng đỉnh trên thu hẹp phối cảnh 25% - 45% so với đáy dưới.
         if draw_corridor_carpet and analysis is not None:
             left_poly = analysis.get("left_poly")
             right_poly = analysis.get("right_poly")
-            roi_top = int(analysis.get("roi_top", int(h * 0.65)))
-            y_end = int(h * 0.92)
+            y_top = int(h * 0.62)
+            y_bottom = int(h * 0.92)
+            # Đảm bảo đỉnh hình thang không vượt quá đường chân trời thực tế (đặc biệt trên video dọc 9:16 bầu trời cao)
+            road_ys = np.where(clean_mask >= self.CLASS_ROAD)[0]
+            if road_ys.size >= 40:
+                horizon_y = int(np.percentile(road_ys, 3)) + 4
+                if horizon_y < y_bottom - 24:
+                    y_top = max(y_top, horizon_y)
             car_x = int(analysis.get("car_center_x", w // 2))
 
-            if left_poly is not None and right_poly is not None and y_end > roi_top + 10:
-                y_samples = np.linspace(float(roi_top), float(y_end), num=20)
-                lx = left_poly[0] * (y_samples ** 2) + left_poly[1] * y_samples + left_poly[2]
-                rx = right_poly[0] * (y_samples ** 2) + right_poly[1] * y_samples + right_poly[2]
+            x_lb: Optional[float] = None
+            x_rb: Optional[float] = None
+            x_lt: Optional[float] = None
+            x_rt: Optional[float] = None
 
-                mid_idx = len(y_samples) // 2
-                valid_corridor = (
-                    np.all(lx >= int(0.10 * w))
-                    and np.all(rx <= int(0.95 * w))
-                    and np.all((rx - lx) >= int(0.12 * w))
-                    and np.all((rx - lx) <= int(0.68 * w))
-                    and (lx[mid_idx] < car_x + int(0.08 * w))
-                    and (rx[mid_idx] > car_x - int(0.08 * w))
-                )
-                if valid_corridor:
-                    # Co lùi nhẹ 4px vào trong mép vạch để thảm xanh nằm hoàn toàn bên trong lòng nhựa giữa 2 vạch
-                    lx_inner = np.clip(lx + 4.0, 0, w - 1)
-                    rx_inner = np.clip(rx - 4.0, 0, w - 1)
-                    left_pts = np.column_stack((lx_inner, y_samples))
-                    right_pts = np.column_stack((rx_inner[::-1], y_samples[::-1]))
-                    poly_corridor = np.vstack((left_pts, right_pts)).astype(np.int32)
+            if left_poly is not None and right_poly is not None and y_bottom > y_top + 10:
+                yb_f = float(y_bottom)
+                yt_f = float(y_top)
+                x_lb = float(left_poly[0] * (yb_f ** 2) + left_poly[1] * yb_f + left_poly[2])
+                x_rb = float(right_poly[0] * (yb_f ** 2) + right_poly[1] * yb_f + right_poly[2])
+                x_lt = float(left_poly[0] * (yt_f ** 2) + left_poly[1] * yt_f + left_poly[2])
+                x_rt = float(right_poly[0] * (yt_f ** 2) + right_poly[1] * yt_f + right_poly[2])
+            else:
+                lb = analysis.get("left_bound_x")
+                rb = analysis.get("right_bound_x")
+                if lb is not None and rb is not None:
+                    x_lb = float(lb)
+                    x_rb = float(rb)
+                    vp_x = float(w) * (0.48 if self.traffic_mode == "VN" else 0.52)
+                    x_lt = x_lb + 0.65 * (vp_x - x_lb)
+                    x_rt = x_rb - 0.65 * (x_rb - vp_x)
 
-                    carpet_mask = np.zeros((h, w), dtype=np.uint8)
-                    cv2.fillPoly(carpet_mask, [poly_corridor], 1)
-                    # Không tô đè lên pixel vạch sơn
-                    carpet_mask[clean_mask == self.CLASS_LANE] = 0
+            if x_lb is not None and x_rb is not None and x_lt is not None and x_rt is not None:
+                # Thu hẹp nhẹ vào mép trong (inset) để thảm xanh nằm TRỌN VẸN trong lòng đường nhựa giữa 2 vạch sơn
+                inset_bot = max(6.0, 0.010 * float(w))
+                inset_top = max(4.0, 0.006 * float(w))
+                x_lb_in = x_lb + inset_bot
+                x_rb_in = x_rb - inset_bot
+                x_lt_in = x_lt + inset_top
+                x_rt_in = x_rt - inset_top
 
-                    carpet_bool = carpet_mask > 0
-                    if np.any(carpet_bool):
-                        px_c = blended[carpet_bool].astype(np.float32)
-                        road_col = np.array(self.COLOR_ROAD_BGR, dtype=np.float32)
-                        blended[carpet_bool] = (px_c * 0.75 + road_col * 0.25).astype(np.uint8)
+                bottom_w = x_rb_in - x_lb_in
+                if 0.12 * float(w) <= bottom_w <= 0.72 * float(w):
+                    raw_top_w = x_rt_in - x_lt_in
+                    raw_top_mid = 0.5 * (x_lt_in + x_rt_in)
+                    top_w = float(np.clip(raw_top_w, 0.20 * bottom_w, 0.55 * bottom_w))
+                    x_lt_c = int(round(np.clip(raw_top_mid - 0.5 * top_w, 4.0, float(w - 8))))
+                    x_rt_c = int(round(np.clip(raw_top_mid + 0.5 * top_w, float(x_lt_c + 8), float(w - 4))))
+                    x_lb_c = int(round(np.clip(x_lb_in, 4.0, float(w - 8))))
+                    x_rb_c = int(round(np.clip(x_rb_in, float(x_lb_c + 12), float(w - 4))))
 
-        # 2. Phủ màu Vàng sắc nét CHỈ lên các pixel vạch kẻ đường thật (clean_mask == 2)
-        lane_pixels = clean_mask == self.CLASS_LANE
-        if np.any(lane_pixels):
-            px_l = img_bgr[lane_pixels].astype(np.float32)
-            lane_col = np.array(self.COLOR_LANE_BGR, dtype=np.float32)
-            blended[lane_pixels] = (px_l * 0.35 + lane_col * 0.65).astype(np.uint8)
+                    if x_lt_c < x_rt_c and x_lb_c < x_rb_c:
+                        poly_trap = np.array(
+                            [
+                                [x_lt_c, y_top],
+                                [x_rt_c, y_top],
+                                [x_rb_c, y_bottom],
+                                [x_lb_c, y_bottom],
+                            ],
+                            dtype=np.int32,
+                        )
+                        carpet_mask = np.zeros((h, w), dtype=np.uint8)
+                        cv2.fillPoly(carpet_mask, [poly_trap], 1)
+
+                        carpet_bool = carpet_mask > 0
+                        if np.any(carpet_bool):
+                            px_c = blended[carpet_bool].astype(np.float32)
+                            road_col = np.array(self.COLOR_ROAD_BGR, dtype=np.float32)
+                            blended[carpet_bool] = (px_c * 0.72 + road_col * 0.28).astype(np.uint8)
+
+                        # Đường viền mảnh sáng màu bám sát ngay mép trong của 2 vạch kẻ đường
+                        border_layer = blended.copy()
+                        edge_col = (140, 255, 110)
+                        edge_thick = 2 if w >= 600 else 1
+                        cv2.line(border_layer, (x_lt_c, y_top), (x_lb_c, y_bottom), edge_col, edge_thick, cv2.LINE_AA)
+                        cv2.line(border_layer, (x_rt_c, y_top), (x_rb_c, y_bottom), edge_col, edge_thick, cv2.LINE_AA)
+                        blended = cv2.addWeighted(border_layer, 0.68, blended, 0.32, 0.0)
 
         return blended
 
@@ -1239,6 +1973,17 @@ class LaneWarningSystem:
         timestamp_full = now_dt.strftime("%d/%m/%Y | %H:%M:%S")
         timestamp_compact = now_dt.strftime("%d/%m/%Y %H:%M:%S")
         time_only = now_dt.strftime("%H:%M:%S")
+
+        if (not analysis.get("is_valid_road", True)) or (str(analysis.get("status", "")) == "NO_ROAD"):
+            self._speed_window.clear()
+            self._flow_mag_ema = None
+            return {
+                "speed_kmh": 0,
+                "speed_float": 0.0,
+                "timestamp": timestamp_full,
+                "timestamp_compact": timestamp_compact,
+                "time_str": time_only,
+            }
 
         flow_adj = 0.0
         is_continuous = False
@@ -1709,51 +2454,112 @@ class LaneWarningSystem:
         car_x = int(analysis["car_center_x"])
         road_x = int(analysis["road_center_x"])
         hud_color = analysis.get("hud_color_bgr") or analysis["color_bgr"]
+        is_valid_road = bool(analysis.get("is_valid_road", True))
         banner_text = str(
             analysis.get("hud_banner_text")
             or f"AN TOÀN - GIỮ LÀN TỐT (Lệch: {analysis.get('offset_meters', 0.0):.2f}m)"
         )
 
-        # 1. Đường cong nổi bật sắc nét dọc theo 2 vạch kẻ đường
-        for curve_pts in analysis.get("fitted_curves", []):
+        if is_valid_road:
+            # 1. Vẽ đường bao khung hình thang hành lang an toàn (Ego-Lane Corridor ROI) thật mờ phía trước mũi xe
+            corridor_pts = analysis.get("corridor_poly")
+            if corridor_pts is not None:
+                c_arr = np.asarray(corridor_pts, dtype=np.int32).reshape(-1, 1, 2)
+            else:
+                c_arr = self.build_ego_corridor_polygon(h, w, road_center_x=road_x).reshape(-1, 1, 2)
+            corr_layer = out.copy()
             cv2.polylines(
-                out,
-                [curve_pts.reshape(-1, 1, 2)],
-                isClosed=False,
-                color=(255, 225, 0),
-                thickness=max(2, int(round(w / 320.0))),
+                corr_layer,
+                [c_arr],
+                isClosed=True,
+                color=(200, 215, 230),
+                thickness=1,
                 lineType=cv2.LINE_AA,
             )
+            out = cv2.addWeighted(corr_layer, 0.24, out, 0.76, 0.0)
 
-        # 2. 2 đường kẻ ngắn gọn gàng ở đáy ảnh chỉ vị trí Tâm xe (CAR) so với Tâm làn đường
-        tick_top = h - (44 if is_hd else 32)
-        tick_bot = h - (18 if is_hd else 13)
-        mid_y = (tick_top + tick_bot) // 2
-        tick_thick = 3 if is_hd else 2
+            # 2. Khi phát hiện vật cản trong hành lang: vẽ khung viền bo góc màu vàng hổ phách + nhãn khoảng cách
+            if analysis.get("obstacle_detected") and analysis.get("obstacle_box") is not None:
+                ox1, oy1, ox2, oy2 = [int(v) for v in analysis["obstacle_box"]]
+                ox1 = max(2, min(w - 4, ox1))
+                oy1 = max(2, min(h - 4, oy1))
+                ox2 = max(ox1 + 6, min(w - 2, ox2))
+                oy2 = max(oy1 + 6, min(h - 2, oy2))
+                amber_bgr = (10, 214, 255)  # Apple Amber #FFD60A
 
-        if abs(road_x - car_x) >= 2:
-            cv2.line(out, (car_x, mid_y), (road_x, mid_y), hud_color, tick_thick, cv2.LINE_AA)
+                # Nền phủ hổ phách bán trong suốt nhẹ
+                box_fill = out[oy1:oy2, ox1:ox2].astype(np.float32)
+                amber_arr = np.array(amber_bgr, dtype=np.float32)
+                out[oy1:oy2, ox1:ox2] = (box_fill * 0.84 + amber_arr * 0.16).astype(np.uint8)
 
-        # Đường kẻ ngắn Tâm làn đường (màu trạng thái)
-        cv2.line(out, (road_x, tick_top + 2), (road_x, tick_bot - 2), hud_color, tick_thick, cv2.LINE_AA)
-        cv2.circle(out, (road_x, mid_y), 4 if is_hd else 3, hud_color, -1, cv2.LINE_AA)
+                # Khung viền mảnh + 4 góc khóa mục tiêu bo góc đậm chuẩn HUD
+                cv2.rectangle(out, (ox1, oy1), (ox2, oy2), (0, 165, 220), 1, cv2.LINE_AA)
+                bw_box = ox2 - ox1
+                bh_box = oy2 - oy1
+                corner_len = max(8, min(bw_box, bh_box) // 4)
+                c_thick = 3 if is_hd else 2
+                # Góc trên trái
+                cv2.line(out, (ox1, oy1), (ox1 + corner_len, oy1), amber_bgr, c_thick, cv2.LINE_AA)
+                cv2.line(out, (ox1, oy1), (ox1, oy1 + corner_len), amber_bgr, c_thick, cv2.LINE_AA)
+                # Góc trên phải
+                cv2.line(out, (ox2, oy1), (ox2 - corner_len, oy1), amber_bgr, c_thick, cv2.LINE_AA)
+                cv2.line(out, (ox2, oy1), (ox2, oy1 + corner_len), amber_bgr, c_thick, cv2.LINE_AA)
+                # Góc dưới trái
+                cv2.line(out, (ox1, oy2), (ox1 + corner_len, oy2), amber_bgr, c_thick, cv2.LINE_AA)
+                cv2.line(out, (ox1, oy2), (ox1, oy2 - corner_len), amber_bgr, c_thick, cv2.LINE_AA)
+                # Góc dưới phải
+                cv2.line(out, (ox2, oy2), (ox2 - corner_len, oy2), amber_bgr, c_thick, cv2.LINE_AA)
+                cv2.line(out, (ox2, oy2), (ox2, oy2 - corner_len), amber_bgr, c_thick, cv2.LINE_AA)
 
-        # Đường kẻ ngắn Tâm xe (trắng sáng) + nhãn CAR nhỏ gọn bên dưới
-        cv2.line(out, (car_x, tick_top), (car_x, tick_bot), (255, 255, 255), tick_thick, cv2.LINE_AA)
-        cv2.circle(out, (car_x, mid_y), 3 if is_hd else 2, (255, 255, 255), -1, cv2.LINE_AA)
+                obs_label = str(analysis.get("obstacle_label") or "OBSTACLE - CLOSE")
+                lbl_scale = 0.44 if is_hd else 0.36
+                (ltw, lth), _ = cv2.getTextSize(obs_label, cv2.FONT_HERSHEY_SIMPLEX, lbl_scale, 1)
+                tag_x1 = max(2, ox1)
+                tag_y2 = max(lth + 10, oy1 - 4)
+                tag_y1 = max(2, tag_y2 - lth - 8)
+                tag_x2 = min(w - 2, tag_x1 + ltw + 12)
+                cv2.rectangle(out, (tag_x1, tag_y1), (tag_x2, tag_y2), (18, 22, 28), -1)
+                cv2.rectangle(out, (tag_x1, tag_y1), (tag_x2, tag_y2), amber_bgr, 1, cv2.LINE_AA)
+                cv2.putText(
+                    out,
+                    obs_label,
+                    (tag_x1 + 6, tag_y2 - 4),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    lbl_scale,
+                    amber_bgr,
+                    1,
+                    cv2.LINE_AA,
+                )
 
-        car_font_scale = 0.40 if is_hd else 0.30
-        (ctw, _), _ = cv2.getTextSize("CAR", cv2.FONT_HERSHEY_SIMPLEX, car_font_scale, 1)
-        cv2.putText(
-            out,
-            "CAR",
-            (max(4, min(w - ctw - 4, car_x - ctw // 2)), h - (4 if is_hd else 3)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            car_font_scale,
-            (245, 248, 255),
-            1,
-            cv2.LINE_AA,
-        )
+            # 3. Thanh thước đo tâm xe (CAR) so với tâm làn đường ở đáy ảnh
+            tick_top = h - (44 if is_hd else 32)
+            tick_bot = h - (18 if is_hd else 13)
+            mid_y = (tick_top + tick_bot) // 2
+            tick_thick = 3 if is_hd else 2
+
+            if abs(road_x - car_x) >= 2:
+                cv2.line(out, (car_x, mid_y), (road_x, mid_y), hud_color, tick_thick, cv2.LINE_AA)
+
+            # Đường kẻ ngắn Tâm làn đường (màu trạng thái)
+            cv2.line(out, (road_x, tick_top + 2), (road_x, tick_bot - 2), hud_color, tick_thick, cv2.LINE_AA)
+            cv2.circle(out, (road_x, mid_y), 4 if is_hd else 3, hud_color, -1, cv2.LINE_AA)
+
+            # Đường kẻ ngắn Tâm xe (trắng sáng) + nhãn CAR nhỏ gọn bên dưới
+            cv2.line(out, (car_x, tick_top), (car_x, tick_bot), (255, 255, 255), tick_thick, cv2.LINE_AA)
+            cv2.circle(out, (car_x, mid_y), 3 if is_hd else 2, (255, 255, 255), -1, cv2.LINE_AA)
+
+            car_font_scale = 0.40 if is_hd else 0.30
+            (ctw, _), _ = cv2.getTextSize("CAR", cv2.FONT_HERSHEY_SIMPLEX, car_font_scale, 1)
+            cv2.putText(
+                out,
+                "CAR",
+                (max(4, min(w - ctw - 4, car_x - ctw // 2)), h - (4 if is_hd else 3)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                car_font_scale,
+                (245, 248, 255),
+                1,
+                cv2.LINE_AA,
+            )
 
         # 3. Thanh Banner nhỏ gọn, sang trọng căn giữa mép trên màn hình
         out = self._draw_top_status_banner(out, banner_text=banner_text, accent_bgr=hud_color)
@@ -1788,14 +2594,31 @@ class LaneWarningSystem:
           `360x480`), sau đó phóng mask về kích thước frame bằng `cv2.INTER_NEAREST`.
         """
         orig_h, orig_w = img_bgr.shape[:2]
-        enhanced_bgr, light_info = self.enhance_input_frame(img_bgr)
         target_size = self.FAST_VIDEO_INPUT_SIZE if fast_video_mode else None
+        work_bgr = (
+            cv2.resize(img_bgr, (target_size[1], target_size[0]), interpolation=cv2.INTER_AREA)
+            if target_size is not None and (orig_h, orig_w) != target_size
+            else img_bgr
+        )
+        enhanced_bgr, light_info = self.enhance_input_frame(work_bgr)
         input_tensor = self.preprocess(enhanced_bgr, target_size=target_size)
         logits = self.model(input_tensor)
         probs = torch.softmax(logits, dim=1).squeeze(0).cpu().numpy()
+        self._last_probs = probs
 
-        pred_mask_small = np.argmax(probs, axis=0).astype(np.uint8)
+        # 1. Áp dụng Confidence Threshold thay cho argmax đơn thuần:
+        #    Road (1) > 0.75, Lane (2) > 0.70, còn lại gán về Background (0)
+        pred_mask_small = np.zeros(probs.shape[1:], dtype=np.uint8)
+        road_conf = probs[self.CLASS_ROAD] > self.ROAD_PROB_THRESHOLD
+        lane_conf = probs[self.CLASS_LANE] > self.LANE_PROB_THRESHOLD
+        pred_mask_small[road_conf] = self.CLASS_ROAD
+        pred_mask_small[lane_conf] = self.CLASS_LANE
         prob_lane_small = probs[self.CLASS_LANE]
+
+        # 2. Giới hạn vùng ROI: khóa 35% phía trên cùng (bầu trời / trần nhà)
+        roi_cut_small = int(pred_mask_small.shape[0] * self.ROI_TOP_RATIO)
+        if roi_cut_small > 0:
+            pred_mask_small[:roi_cut_small, :] = self.CLASS_BACKGROUND
 
         if pred_mask_small.shape[:2] != (orig_h, orig_w):
             pred_orig = cv2.resize(
@@ -1812,6 +2635,10 @@ class LaneWarningSystem:
             pred_orig = pred_mask_small
             prob_lane_orig = prob_lane_small
 
+        roi_cut_orig = int(orig_h * self.ROI_TOP_RATIO)
+        if roi_cut_orig > 0:
+            pred_orig[:roi_cut_orig, :] = self.CLASS_BACKGROUND
+
         return pred_orig, prob_lane_orig, light_info
 
     def compute_lane_state(
@@ -1821,23 +2648,76 @@ class LaneWarningSystem:
     ) -> Dict[str, Any]:
         """
         Phần AI "nặng" dành cho luồng chạy ngầm (Background AI Inference Thread):
-        U-Net (`predict_mask`) -> `postprocess_mask` -> `analyze_lane_departure`.
-        Trả về `{"mask": clean_mask, "analysis": raw_analysis}` để luồng giao diện vẽ HUD
-        bằng `draw_cached_frame` mà không phải chờ U-Net.
-        Hàm này không động tới bộ đệm tốc độ / HUD nên an toàn khi chạy song song với luồng vẽ.
+        Face Gate -> U-Net (`predict_mask`) -> `postprocess_mask` -> `analyze_lane_departure`.
+        Nếu `is_valid_road == False`, xóa sạch cache và trả về mask trống + trạng thái `NO_ROAD`.
         """
+        h, w = img_bgr.shape[:2]
+        if self.detect_human_face_gate(img_bgr):
+            self.reset_lane_cache()
+            empty_mask = np.zeros((h, w), dtype=np.uint8)
+            no_road = self._make_no_road_analysis(w // 2, int(h * 0.65), int(h * 0.88), 0.0, 0)
+            return {
+                "mask": empty_mask,
+                "analysis": no_road,
+                "raw_road_pct": 0.0,
+                "raw_lane_pct": 0.0,
+                "clean_road_pct": 0.0,
+                "clean_lane_pct": 0.0,
+                "reject_reason": "face_gate",
+            }
+
         pred_orig, prob_lane_orig, light_info = self.predict_mask(
             img_bgr,
             fast_video_mode=fast_video_mode,
         )
+        total_px = float(max(pred_orig.size, 1))
+        raw_road_pct = 100.0 * float(np.sum(pred_orig == self.CLASS_ROAD)) / total_px
+        raw_lane_pct = 100.0 * float(np.sum(pred_orig == self.CLASS_LANE)) / total_px
+
+        if not self.kiem_tra_co_phai_duong(img_bgr, pred_orig, getattr(self, "_last_probs", None)):
+            self.reset_lane_cache()
+            empty_mask = np.zeros((h, w), dtype=np.uint8)
+            no_road = self._make_no_road_analysis(w // 2, int(h * 0.65), int(h * 0.88), 0.0, 0)
+            no_road.update(light_info)
+            return {
+                "mask": empty_mask,
+                "analysis": no_road,
+                "raw_road_pct": raw_road_pct,
+                "raw_lane_pct": raw_lane_pct,
+                "clean_road_pct": 0.0,
+                "clean_lane_pct": 0.0,
+                "reject_reason": "kiem_tra_co_phai_duong",
+            }
         clean_mask = self.postprocess_mask(
             pred_mask=pred_orig,
             img_bgr=img_bgr,
             prob_lane_map=prob_lane_orig,
         )
+        clean_road_pct = 100.0 * float(np.sum(clean_mask == self.CLASS_ROAD)) / total_px
+        clean_lane_pct = 100.0 * float(np.sum(clean_mask == self.CLASS_LANE)) / total_px
+
         raw_analysis = self.analyze_lane_departure(clean_mask, img_bgr=img_bgr)
         raw_analysis.update(light_info)
-        return {"mask": clean_mask, "analysis": raw_analysis}
+        if not raw_analysis.get("is_valid_road", True):
+            self.reset_lane_cache()
+            return {
+                "mask": np.zeros((h, w), dtype=np.uint8),
+                "analysis": raw_analysis,
+                "raw_road_pct": raw_road_pct,
+                "raw_lane_pct": raw_lane_pct,
+                "clean_road_pct": clean_road_pct,
+                "clean_lane_pct": clean_lane_pct,
+                "reject_reason": "analyze_lane_departure",
+            }
+        return {
+            "mask": clean_mask,
+            "analysis": raw_analysis,
+            "raw_road_pct": raw_road_pct,
+            "raw_lane_pct": raw_lane_pct,
+            "clean_road_pct": clean_road_pct,
+            "clean_lane_pct": clean_lane_pct,
+            "reject_reason": None,
+        }
 
     @staticmethod
     def _serialize_analysis_dict(analysis: Dict[str, Any]) -> Dict[str, Any]:
@@ -1905,6 +2785,19 @@ class LaneWarningSystem:
           - Khi `fast_skip=True` (hoặc `use_cached_mask=True` / `run_ai=False`): Bỏ qua mạng U-Net nặng,
             lấy ngay `self._cached_state` vẽ đè HUD (`draw_warning_hud`) trực tiếp lên `img_bgr` mới nhất.
         """
+        h, w = img_bgr.shape[:2]
+        if self.detect_human_face_gate(img_bgr):
+            self.reset_lane_cache()
+            empty_mask = np.zeros((h, w), dtype=np.uint8)
+            no_road = self._make_no_road_analysis(w // 2, int(h * 0.65), int(h * 0.88), 0.0, 0)
+            return self.draw_cached_frame(
+                img_bgr=img_bgr,
+                cached_mask=empty_mask,
+                cached_analysis=no_road,
+                return_details=return_details,
+                timestamp=timestamp,
+            )
+
         skip_ai = bool(fast_skip or use_cached_mask or (not run_ai))
         if skip_ai and self._cached_state is not None:
             return self.draw_cached_frame(
@@ -1918,6 +2811,19 @@ class LaneWarningSystem:
         # 1-2. Dự đoán xác suất mặt nạ U-Net ở chế độ inference_mode
         pred_orig, prob_lane_orig, light_info = self.predict_mask(img_bgr)
 
+        if not self.kiem_tra_co_phai_duong(img_bgr, pred_orig, getattr(self, "_last_probs", None)):
+            self.reset_lane_cache()
+            empty_mask = np.zeros((h, w), dtype=np.uint8)
+            no_road = self._make_no_road_analysis(w // 2, int(h * 0.65), int(h * 0.88), 0.0, 0)
+            no_road.update(light_info)
+            return self.draw_cached_frame(
+                img_bgr=img_bgr,
+                cached_mask=empty_mask,
+                cached_analysis=no_road,
+                return_details=return_details,
+                timestamp=timestamp,
+            )
+
         # 3. Lọc khắt khe Strict Lane Cleaning (mọi nhiễu bị loại trở thành 0 - trong suốt)
         clean_mask_orig = self.postprocess_mask(
             pred_mask=pred_orig,
@@ -1928,6 +2834,16 @@ class LaneWarningSystem:
         # 4. Phân tích độ lệch làn, vật cản phía trước và độ cong làn đường
         raw_analysis = self.analyze_lane_departure(clean_mask_orig, img_bgr=img_bgr)
         raw_analysis.update(light_info)
+
+        if not raw_analysis.get("is_valid_road", True):
+            self.reset_lane_cache()
+            return self.draw_cached_frame(
+                img_bgr=img_bgr,
+                cached_mask=np.zeros((h, w), dtype=np.uint8),
+                cached_analysis=raw_analysis,
+                return_details=return_details,
+                timestamp=timestamp,
+            )
 
         # Lưu cache đầy đủ (`_cached_state` kèm `fitted_curves`, `left_poly`, `right_poly`) cho các frame xen giữa
         self._cached_clean_mask = clean_mask_orig

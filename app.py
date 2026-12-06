@@ -18,14 +18,13 @@ import json
 import os
 import threading
 import time
+import traceback
 from typing import Any, Dict, List, Optional, Tuple, Union
-import wave
 
 import cv2
 import numpy as np
 from PIL import Image
 import streamlit as st
-import streamlit.components.v1 as components
 import torch
 
 import src.lane_warning as lane_warning_module
@@ -39,8 +38,13 @@ DEFAULT_VIDEO_PATH = os.path.join(BASE_DIR, "cam_oto.mp4")
 VN_EXP_DIR = os.path.join(BASE_DIR, "outputs", "week7_vn_experiment")
 VN_VIDEO_PATH = os.path.join(VN_EXP_DIR, "demo_lane_warning.mp4")
 STREAM_CACHE_DIR = os.path.join(VN_EXP_DIR, "_stream_uploads")
+AUDIO_ASSETS_DIR = os.path.join(BASE_DIR, "assets", "audio")
+DANGER_AUDIO_PATH = os.path.join(AUDIO_ASSETS_DIR, "danger_lane.mp3")
+WARNING_AUDIO_PATH = os.path.join(AUDIO_ASSETS_DIR, "warning_obstacle.mp3")
+ALERT_COOLDOWN: float = 4.5
 VN_SUMMARY_PATH = os.path.join(VN_EXP_DIR, "warning_summary.json")
-STREAM_TARGET_SIZE: Tuple[int, int] = (640, 360)
+STREAM_TARGET_HEIGHT: int = 480
+STREAM_TARGET_SIZE: Tuple[int, int] = (854, 480)
 STREAM_JPEG_QUALITY: int = 65
 TRAINING_CURVES_PATH = os.path.join(BASE_DIR, "outputs", "week8_final_report", "training_curves.png")
 
@@ -53,7 +57,9 @@ st.set_page_config(
 )
 
 
-MODEL_CACHE_VERSION = "async_worker_v3"
+MODEL_CACHE_VERSION = "async_worker_v17"
+AI_FRAME_SKIP: int = 3
+ENABLE_STREAM_DIAG_LOG: bool = True
 
 
 @st.cache_resource
@@ -68,11 +74,12 @@ def get_lane_warning_system(
     (nguyên nhân gốc của `AttributeError: ... no attribute 'predict_mask'`).
     """
     _ = cache_version
-    try:
-        torch.set_num_threads(4)
-        torch.set_num_interop_threads(1)
-    except RuntimeError:
-        pass
+    if not torch.cuda.is_available():
+        try:
+            torch.set_num_threads(max(2, os.cpu_count() or 4))
+            torch.set_num_interop_threads(1)
+        except RuntimeError:
+            pass
     if not hasattr(lane_warning_module.LaneWarningSystem, "compute_lane_state"):
         importlib.reload(lane_warning_module)
     return lane_warning_module.LaneWarningSystem(weights_path=weights_path, traffic_mode="VN")
@@ -105,12 +112,57 @@ def frame_bgr_to_base64_jpeg(frame_bgr: np.ndarray, quality: int = STREAM_JPEG_Q
     return b64
 
 
+def inject_apple_carplay_css(is_spotlight: bool = False) -> None:
+    """
+    Hệ thống nền & Phông chữ chuẩn Apple (Apple CarPlay / Dynamic Island / macOS Spotlight):
+      - Nền tổng thể màu tối sâu `#0B0F17`, bộ phông `-apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif`.
+      - Chỉ số số học dùng `font-variant-numeric: tabular-nums`.
+      - Ẩn toàn bộ thanh công cụ mặc định của Streamlit (`header[data-testid="stHeader"]`, `#MainMenu`, `footer`, sidebar).
+      - Không dùng `@keyframes` lặp vô hạn, giới hạn `backdrop-filter: blur(10px)` để tối ưu CPU/RAM.
+    """
+    layout_rules = (
+        ".block-container{max-width:580px !important;padding-top:2.2rem !important;padding-bottom:2rem !important;margin:0 auto !important;}"
+        "[data-testid='stVerticalBlockBorderWrapper']{background:rgba(28,28,32,0.78) !important;backdrop-filter:blur(10px) !important;-webkit-backdrop-filter:blur(10px) !important;border:1px solid rgba(255,255,255,0.14) !important;border-radius:20px !important;box-shadow:0 24px 48px rgba(0,0,0,0.55) !important;padding:24px 26px !important;}"
+        if is_spotlight
+        else ".block-container{max-width:1280px !important;padding-top:0.45rem !important;padding-bottom:0.35rem !important;padding-left:1rem !important;padding-right:1rem !important;margin:0 auto !important;}"
+    )
+    css = (
+        "<style>"
+        "html,body,[data-testid='stAppViewContainer'],[data-testid='stApp']{background-color:#0B0F17 !important;color:#F5F5F7 !important;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',sans-serif !important;}"
+        "header[data-testid='stHeader'],#MainMenu,footer,[data-testid='stToolbar'],[data-testid='stDecoration'],section[data-testid='stSidebar'],[data-testid='collapsedControl']{display:none !important;}"
+        f"{layout_rules}"
+        ".tabular-num{font-variant-numeric:tabular-nums !important;font-feature-settings:'tnum' 1 !important;}"
+        ".stButton>button[kind='primary']{background:#0A84FF !important;color:#FFFFFF !important;border:none !important;border-radius:999px !important;height:46px !important;font-weight:600 !important;font-size:0.98rem !important;letter-spacing:0.01em !important;box-shadow:0 8px 20px rgba(10,132,255,0.38) !important;width:100% !important;}"
+        ".stButton>button[kind='primary']:hover{background:#2090FF !important;}"
+        ".stButton>button[kind='secondary']{background:rgba(28,28,32,0.75) !important;color:#F5F5F7 !important;backdrop-filter:blur(10px) !important;-webkit-backdrop-filter:blur(10px) !important;border:1px solid rgba(255,255,255,0.16) !important;border-radius:999px !important;height:38px !important;padding:0 16px !important;font-weight:600 !important;font-size:0.88rem !important;}"
+        ".stButton>button[kind='secondary']:hover{border-color:rgba(255,255,255,0.32) !important;background:rgba(44,44,48,0.85) !important;}"
+        ".stImage,[data-testid='stImage']{width:100% !important;display:flex !important;justify-content:center !important;align-items:center !important;margin:4px 0 !important;}"
+        ".stImage img,[data-testid='stImage'] img{width:auto !important;height:auto !important;max-width:100% !important;max-height:82vh !important;object-fit:contain !important;border-radius:16px !important;background:#080B11 !important;border:1px solid rgba(255,255,255,0.10) !important;box-shadow:0 16px 36px rgba(0,0,0,0.48) !important;}"
+        "</style>"
+    )
+    st.markdown(css, unsafe_allow_html=True)
+
+
+def resize_preserve_aspect(frame_bgr: np.ndarray, target_h: int = STREAM_TARGET_HEIGHT) -> np.ndarray:
+    """
+    Resize frame theo chiều cao chuẩn (`target_h = 480`) và tự tính `target_w` theo đúng tỷ lệ `orig_w / orig_h`
+    của video gốc để cả video ngang (16:9) lẫn video dọc (9:16) đều giữ nguyên Aspect Ratio, không bị kéo bẹt.
+    """
+    orig_h, orig_w = frame_bgr.shape[:2]
+    if orig_h <= 0 or orig_w <= 0:
+        return frame_bgr
+    target_w = max(2, int(orig_w * (float(target_h) / float(orig_h))))
+    if (orig_w, orig_h) == (target_w, target_h):
+        return frame_bgr
+    return cv2.resize(frame_bgr, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+
+
 def build_fast_stream_frame_html(frame_bgr: np.ndarray, quality: int = STREAM_JPEG_QUALITY) -> str:
-    """DOM tối giản cho khung hình stream (JPEG 65%, không dựng khối CSS nặng mỗi frame, không dùng ImageList.js)."""
+    """DOM tối giản cho khung hình stream (giữ nguyên tỷ lệ gốc, max-height 82vh, object-fit contain)."""
     b64 = frame_bgr_to_base64_jpeg(frame_bgr, quality=quality)
     return (
         f'<img src="data:image/jpeg;base64,{b64}" '
-        f'style="width:100%;max-height:520px;object-fit:contain;border-radius:10px;display:block;margin:4px auto 8px auto;background:#0f141d;" />'
+        f'style="width:auto;height:auto;max-width:100%;max-height:82vh;object-fit:contain;border-radius:16px;display:block;margin:4px auto;background:#080B11;border:1px solid rgba(255,255,255,0.10);" />'
     )
 
 
@@ -120,23 +172,23 @@ def build_html_image_block(
     is_bgr: bool = False,
     jpeg_quality: int = STREAM_JPEG_QUALITY,
 ) -> str:
-    """Tạo khối HTML Base64 cho khung hình chính (không phụ thuộc ImageList.js)."""
+    """Tạo khối HTML Base64 cho khung hình chính chuẩn Apple CarPlay (bo góc 16px, max-height 82vh, giữ tỷ lệ gốc)."""
     if is_bgr and isinstance(img, np.ndarray):
         b64 = frame_bgr_to_base64_jpeg(img, quality=jpeg_quality)
         mime = "image/jpeg"
     else:
         b64, mime = image_to_base64(img)
     cap_html = (
-        f'<div style="margin-top: 8px; font-size: 0.92rem; color: #cbd5e1; font-weight: 500;">{caption}</div>'
+        f'<div style="margin-top:8px;font-size:0.86rem;color:#98989D;font-weight:500;">{caption}</div>'
         if caption
         else ""
     )
-    return f"""
-    <div style="border: 1px solid #2d3748; border-radius: 14px; padding: 10px; background: #0f141d; margin: 6px 0 12px 0; text-align: center; box-shadow: 0 8px 24px rgba(0,0,0,0.35);">
-        <img src="data:{mime};base64,{b64}" style="width: 100%; max-height: 560px; object-fit: contain; border-radius: 10px; display: block; margin: 0 auto;" />
-        {cap_html}
-    </div>
-    """
+    return (
+        '<div style="border:1px solid rgba(255,255,255,0.10);border-radius:16px;padding:8px;background:rgba(16,18,24,0.82);margin:4px auto 8px auto;text-align:center;box-shadow:0 16px 36px rgba(0,0,0,0.45);">'
+        f'<img src="data:{mime};base64,{b64}" style="width:auto;height:auto;max-width:100%;max-height:82vh;object-fit:contain;border-radius:14px;display:block;margin:0 auto;background:#080B11;" />'
+        f'{cap_html}'
+        '</div>'
+    )
 
 
 def render_html_image(
@@ -147,6 +199,147 @@ def render_html_image(
     st.markdown(build_html_image_block(img, caption=caption), unsafe_allow_html=True)
 
 
+def _get_dynamic_island_theme(hud_status: str) -> Dict[str, str]:
+    """Bảng màu và hiệu ứng Siri Glow tĩnh cho thanh Dynamic Island theo trạng thái cảnh báo."""
+    theme_map = {
+        "SAFE": {
+            "accent": "#30D158",
+            "border": "rgba(48, 209, 88, 0.42)",
+            "glow": "0 0 20px rgba(48, 209, 88, 0.45)",
+            "title": "AN TOÀN — GIỮ LÀN TỐT",
+        },
+        "WARNING": {
+            "accent": "#FFD60A",
+            "border": "rgba(255, 214, 10, 0.48)",
+            "glow": "0 0 20px rgba(255, 214, 10, 0.45)",
+            "title": "CHÚ Ý — LỆCH LÀN / VẬT CẢN",
+        },
+        "DANGER": {
+            "accent": "#FF453A",
+            "border": "rgba(255, 69, 58, 0.58)",
+            "glow": "0 0 24px rgba(255, 69, 58, 0.55)",
+            "title": "NGUY HIỂM — CHỆCH LÀN ĐƯỜNG",
+        },
+        "NO_ROAD": {
+            "accent": "#E5E5EA",
+            "border": "rgba(255, 255, 255, 0.18)",
+            "glow": "0 0 14px rgba(255, 255, 255, 0.18)",
+            "title": "ĐANG CHỜ TÍN HIỆU ĐƯỜNG GIAO THÔNG",
+        },
+    }
+    return theme_map.get(hud_status, theme_map["NO_ROAD"])
+
+
+def build_dynamic_island_html(
+    hud_status: str,
+    short_msg: str = "",
+    timestamp_str: str = "",
+    stream_label: str = "",
+) -> str:
+    """
+    Thanh trạng thái cảnh báo HUD kiểu Dynamic Island + Siri Glow (1 dòng phẳng, không thụt lề):
+      - Hình viên thuốc (`border-radius: 999px`), nền kính mờ tối `rgba(22, 22, 26, 0.72)`, `backdrop-filter: blur(10px)`.
+      - Đổi màu viền phát sáng tĩnh (`box-shadow`) theo đúng `SAFE` / `WARNING` / `DANGER` / `NO_ROAD`.
+    """
+    th = _get_dynamic_island_theme(hud_status)
+    ts_display = timestamp_str or datetime.now().strftime("%H:%M:%S")
+    sub_txt = short_msg if short_msg else ("Đang chờ tín hiệu đường..." if hud_status == "NO_ROAD" else "Hệ thống ADAS đang giám sát")
+    meta_txt = f"{stream_label} · {ts_display}" if stream_label else ts_display
+
+    return (
+        f'<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;max-width:780px;margin:2px auto 8px auto;padding:9px 20px;border-radius:999px;background:rgba(22,22,26,0.72);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid {th["border"]};box-shadow:{th["glow"]};">'
+        '<div style="display:flex;align-items:center;gap:10px;min-width:0;">'
+        f'<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:{th["accent"]};box-shadow:0 0 8px {th["accent"]};flex-shrink:0;"></span>'
+        f'<span style="font-size:0.92rem;font-weight:700;color:{th["accent"]};letter-spacing:0.02em;white-space:nowrap;">{th["title"]}</span>'
+        '<span style="color:rgba(255,255,255,0.22);">|</span>'
+        f'<span style="font-size:0.86rem;color:#E5E5EA;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{sub_txt}</span>'
+        '</div>'
+        f'<span class="tabular-num" style="font-size:0.78rem;color:#98989D;font-weight:500;white-space:nowrap;font-variant-numeric:tabular-nums;">{meta_txt}</span>'
+        '</div>'
+    )
+
+
+def build_carplay_telemetry_html(
+    hud_status: str,
+    offset_meters: float,
+    direction: str,
+    speed_kmh: Optional[int] = None,
+    lighting_mode: str = "NORMAL",
+    infer_ms: float = 0.0,
+    fps_val: float = 0.0,
+) -> str:
+    """
+    Cụm đồng hồ Telemetry kiểu Apple CarPlay (4 thẻ kính mờ bo góc 16px ở cạnh dưới khung hình):
+      1. Tốc độ (`km/h`)
+      2. Độ lệch tâm làn (`m`)
+      3. Chế độ ánh sáng (`NORMAL / ANTI-GLARE / LOW LIGHT`)
+      4. Độ trễ AI (`ms`)
+    Toàn bộ chỉ số số học dùng `font-variant-numeric: tabular-nums`.
+    """
+    th = _get_dynamic_island_theme(hud_status)
+    spd_display = 0 if hud_status == "NO_ROAD" else (int(speed_kmh) if speed_kmh is not None else 60)
+
+    abs_m = abs(float(offset_meters))
+    if hud_status == "NO_ROAD":
+        offset_val_txt = "-- m"
+        offset_dir_txt = "Chờ tín hiệu làn"
+    elif direction == "GIỮA" or abs_m < 0.03:
+        offset_val_txt = "0.00 m"
+        offset_dir_txt = "Đúng tâm làn"
+    else:
+        dir_pretty = "Lệch Trái" if direction == "TRÁI" else ("Lệch Phải" if direction == "PHẢI" else direction)
+        offset_val_txt = f"{abs_m:.2f} m"
+        offset_dir_txt = dir_pretty
+
+    raw_light = str(lighting_mode or "NORMAL").upper()
+    if "ANTI-GLARE" in raw_light:
+        light_short = "ANTI-GLARE"
+        light_sub = "Khử chói CLAHE"
+        light_color = "#FFD60A"
+    elif "LOW LIGHT" in raw_light:
+        light_short = "LOW LIGHT"
+        light_sub = "Bù sáng CLAHE"
+        light_color = "#64D2FF"
+    else:
+        light_short = "NORMAL"
+        light_sub = "Ánh sáng chuẩn"
+        light_color = "#30D158"
+
+    ms_val = max(0.0, float(infer_ms))
+    ms_txt = f"{ms_val:.0f} ms" if ms_val > 0.0 else "-- ms"
+    fps_sub = f"{fps_val:.0f} FPS · U-Net" if fps_val > 0.0 else "PyTorch U-Net"
+
+    card_style = (
+        "background:rgba(28,28,32,0.72);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);"
+        "border:1px solid rgba(255,255,255,0.12);border-radius:16px;padding:12px 16px;"
+    )
+
+    return (
+        '<div style="display:grid;grid-template-columns:repeat(4,minmax(135px,1fr));gap:12px;max-width:1120px;margin:6px auto 4px auto;">'
+        f'<div style="{card_style}">'
+        '<div style="font-size:0.74rem;color:#98989D;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;">Tốc độ hành trình</div>'
+        f'<div class="tabular-num" style="font-size:1.55rem;font-weight:700;color:{th["accent"]};margin-top:4px;font-variant-numeric:tabular-nums;">{spd_display} <span style="font-size:0.85rem;color:#98989D;font-weight:500;">km/h</span></div>'
+        '<div style="font-size:0.76rem;color:#8E8E93;margin-top:2px;">Giới hạn 80 km/h</div>'
+        '</div>'
+        f'<div style="{card_style}">'
+        '<div style="font-size:0.74rem;color:#98989D;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;">Độ lệch tâm làn</div>'
+        f'<div class="tabular-num" style="font-size:1.55rem;font-weight:700;color:#F5F5F7;margin-top:4px;font-variant-numeric:tabular-nums;">{offset_val_txt}</div>'
+        f'<div style="font-size:0.76rem;color:#98989D;margin-top:2px;">{offset_dir_txt}</div>'
+        '</div>'
+        f'<div style="{card_style}">'
+        '<div style="font-size:0.74rem;color:#98989D;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;">Chế độ ánh sáng</div>'
+        f'<div style="font-size:1.25rem;font-weight:700;color:{light_color};margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{light_short}</div>'
+        f'<div style="font-size:0.76rem;color:#8E8E93;margin-top:4px;">{light_sub}</div>'
+        '</div>'
+        f'<div style="{card_style}">'
+        '<div style="font-size:0.74rem;color:#98989D;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;">Độ trễ AI</div>'
+        f'<div class="tabular-num" style="font-size:1.55rem;font-weight:700;color:#0A84FF;margin-top:4px;font-variant-numeric:tabular-nums;">{ms_txt}</div>'
+        f'<div class="tabular-num" style="font-size:0.76rem;color:#8E8E93;margin-top:2px;font-variant-numeric:tabular-nums;">{fps_sub}</div>'
+        '</div>'
+        '</div>'
+    )
+
+
 def build_two_status_cards_html(
     hud_status: str,
     short_msg: str,
@@ -155,102 +348,30 @@ def build_two_status_cards_html(
     speed_kmh: Optional[int] = None,
     timestamp_str: str = "",
     stream_label: str = "",
+    lighting_mode: str = "NORMAL",
+    infer_ms: float = 0.0,
+    fps_val: float = 0.0,
 ) -> str:
     """
-    Tạo HTML thanh Dashcam Telemetry (● REC | Ngày Giờ thực tế + Tốc độ + Biển báo 80)
-    kèm 2 thẻ trạng thái lớn theo phong cách Minimalist Dashboard:
-      - Thẻ 1: Trạng thái lái xe (Đổi màu Xanh / Vàng cam / Đỏ + thông báo ngắn gọn).
-      - Thẻ 2: Độ lệch tâm làn: X.XX m (Trái/Phải) kèm giá trị cm trực quan khi < 1.0m.
+    Tạo chuỗi HTML phẳng 1 dòng kết hợp thanh Dynamic Island + cụm 4 đồng hồ Apple CarPlay Telemetry.
+    Giữ nguyên chữ ký hàm để tương thích ngược 100%.
     """
-    theme_map = {
-        "SAFE": {
-            "accent": "#00e676",
-            "speed_color": "#00e5ff",
-            "bg": "linear-gradient(135deg, #0d2818 0%, #102018 100%)",
-            "icon": "🟢",
-            "title": "AN TOÀN",
-        },
-        "WARNING": {
-            "accent": "#ffb300",
-            "speed_color": "#ffb300",
-            "bg": "linear-gradient(135deg, #332409 0%, #241b0b 100%)",
-            "icon": "🟠",
-            "title": "CHÚ Ý",
-        },
-        "DANGER": {
-            "accent": "#ff5252",
-            "speed_color": "#ff5252",
-            "bg": "linear-gradient(135deg, #381016 0%, #260d12 100%)",
-            "icon": "🔴",
-            "title": "NGUY HIỂM",
-        },
-    }
-    th = theme_map.get(hud_status, theme_map["SAFE"])
-
-    abs_m = abs(float(offset_meters))
-    offset_cm = int(round(abs_m * 100.0))
-
-    if direction == "GIỮA" or abs_m < 0.03:
-        main_offset_txt = "0.00 m (Giữa)"
-        sub_offset_txt = "Đi đúng tâm làn đường (0 cm)"
-    else:
-        dir_pretty = "Trái" if direction == "TRÁI" else ("Phải" if direction == "PHẢI" else direction)
-        main_offset_txt = f"{abs_m:.2f} m ({dir_pretty})"
-        if abs_m < 1.0:
-            sub_offset_txt = f"≈ {offset_cm} cm lệch sang {dir_pretty.lower()} (chuẩn làn 3.5 m)"
-        else:
-            sub_offset_txt = f"Lệch sang {dir_pretty.lower()} so với tâm làn (3.5 m)"
-
-    ts_display = timestamp_str or datetime.now().strftime("%d/%m/%Y | %H:%M:%S")
-    spd_display = int(speed_kmh) if speed_kmh is not None else 60
-    badge_html = (
-        f'<span style="color: #94a3b8; font-size: 0.85rem; font-weight: 500; margin-left: 6px;">• {stream_label}</span>'
-        if stream_label
-        else ""
+    island_html = build_dynamic_island_html(
+        hud_status=hud_status,
+        short_msg=short_msg,
+        timestamp_str=timestamp_str,
+        stream_label=stream_label,
     )
-
-    dashcam_bar = f"""
-    <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; background: rgba(12, 16, 24, 0.94); border: 1px solid #334155; border-radius: 12px; padding: 10px 18px; margin: 6px 0 12px 0; box-shadow: 0 4px 14px rgba(0,0,0,0.28);">
-        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 0.96rem; color: #f8fafc; font-weight: 600;">
-            <span style="display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #ff3b30; box-shadow: 0 0 8px #ff3b30;"></span>
-            <span>REC</span>
-            <span style="color: #64748b;">|</span>
-            <span>{ts_display}</span>
-            {badge_html}
-        </div>
-        <div style="display: flex; align-items: center; gap: 12px;">
-            <span style="font-size: 1.35rem; font-weight: 800; color: {th['speed_color']};">{spd_display} <span style="font-size: 0.88rem; color: #cbd5e1; font-weight: 600;">km/h</span></span>
-            <span style="display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 50%; background: #ffffff; border: 3.5px solid #e11d2a; color: #111827; font-size: 0.80rem; font-weight: 800;">80</span>
-        </div>
-    </div>
-    """
-
-    return dashcam_bar + f"""
-    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin: 0 0 12px 0;">
-        <div style="background: {th['bg']}; border: 1.5px solid {th['accent']}; border-left: 6px solid {th['accent']}; border-radius: 14px; padding: 18px 22px; box-shadow: 0 6px 18px rgba(0,0,0,0.28);">
-            <div style="font-size: 0.88rem; letter-spacing: 0.04em; text-transform: uppercase; color: #cbd5e1; font-weight: 600;">
-                Trạng thái lái xe
-            </div>
-            <div style="font-size: 1.75rem; font-weight: 800; color: {th['accent']}; margin-top: 6px; line-height: 1.2;">
-                {th['icon']} {th['title']}
-            </div>
-            <div style="font-size: 1.02rem; color: #f8fafc; font-weight: 500; margin-top: 8px;">
-                {short_msg}
-            </div>
-        </div>
-        <div style="background: linear-gradient(135deg, #101b2d 0%, #131c29 100%); border: 1.5px solid #38bdf8; border-left: 6px solid #38bdf8; border-radius: 14px; padding: 18px 22px; box-shadow: 0 6px 18px rgba(0,0,0,0.28);">
-            <div style="font-size: 0.88rem; letter-spacing: 0.04em; text-transform: uppercase; color: #cbd5e1; font-weight: 600;">
-                Độ lệch tâm làn
-            </div>
-            <div style="font-size: 1.75rem; font-weight: 800; color: #38bdf8; margin-top: 6px; line-height: 1.2;">
-                {main_offset_txt}
-            </div>
-            <div style="font-size: 1.02rem; color: #f8fafc; font-weight: 500; margin-top: 8px;">
-                {sub_offset_txt}
-            </div>
-        </div>
-    </div>
-    """
+    telemetry_html = build_carplay_telemetry_html(
+        hud_status=hud_status,
+        offset_meters=offset_meters,
+        direction=direction,
+        speed_kmh=speed_kmh,
+        lighting_mode=lighting_mode,
+        infer_ms=infer_ms,
+        fps_val=fps_val,
+    )
+    return island_html + telemetry_html
 
 
 def render_two_status_cards(
@@ -261,8 +382,11 @@ def render_two_status_cards(
     speed_kmh: Optional[int] = None,
     timestamp_str: str = "",
     stream_label: str = "",
+    lighting_mode: str = "NORMAL",
+    infer_ms: float = 0.0,
+    fps_val: float = 0.0,
 ) -> None:
-    """Hiển thị thanh Dashcam Telemetry kèm 2 thẻ trạng thái lớn."""
+    """Hiển thị thanh Dynamic Island kèm cụm 4 đồng hồ Apple CarPlay Telemetry."""
     html = build_two_status_cards_html(
         hud_status=hud_status,
         short_msg=short_msg,
@@ -271,112 +395,81 @@ def render_two_status_cards(
         speed_kmh=speed_kmh,
         timestamp_str=timestamp_str,
         stream_label=stream_label,
+        lighting_mode=lighting_mode,
+        infer_ms=infer_ms,
+        fps_val=fps_val,
     )
     st.markdown(html, unsafe_allow_html=True)
 
 
-def generate_alarm_wav_bytes(level: int = 2, sample_rate: int = 22050) -> bytes:
-    """Tạo âm thanh còi cảnh báo (.wav) trong bộ nhớ."""
-    buf = io.BytesIO()
-    if level >= 2:
-        pattern = [(880.0, 0.18), (0.0, 0.05), (660.0, 0.18), (0.0, 0.05)] * 3
-    else:
-        pattern = [(587.33, 0.22), (0.0, 0.10), (587.33, 0.22)]
-
-    segments: List[np.ndarray] = []
-    for freq, dur in pattern:
-        n_samples = int(sample_rate * dur)
-        if freq <= 0.0:
-            segments.append(np.zeros(n_samples, dtype=np.int16))
-        else:
-            t = np.linspace(0.0, dur, n_samples, endpoint=False)
-            envelope = np.ones_like(t)
-            fade = min(int(0.015 * sample_rate), n_samples // 4)
-            if fade > 0:
-                envelope[:fade] = np.linspace(0.0, 1.0, fade)
-                envelope[-fade:] = np.linspace(1.0, 0.0, fade)
-            tone = 0.65 * envelope * np.sin(2.0 * np.pi * freq * t)
-            segments.append((tone * 32767).astype(np.int16))
-
-    pcm_data = np.concatenate(segments) if segments else np.zeros(1000, dtype=np.int16)
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(pcm_data.tobytes())
-    return buf.getvalue()
+@st.cache_data
+def load_audio_base64(filepath: str) -> str:
+    """Đọc file âm thanh `.mp3` có sẵn từ `assets/audio/` và mã hóa Base64 1 lần duy nhất (`@st.cache_data`)."""
+    if not os.path.isfile(filepath):
+        return ""
+    with open(filepath, "rb") as f:
+        return base64.b64encode(f.read()).decode("ascii")
 
 
-@st.cache_resource
+@st.cache_data
 def get_precached_audio_b64() -> Dict[str, str]:
     """
-    Pre-cached Audio (tạo sẵn đúng 1 lần khi khởi động ứng dụng):
-      - `audio_warning_b64`: âm báo chú ý lệch làn / vật cản.
-      - `audio_danger_b64`: còi cảnh báo khẩn đè vạch.
-    Khi phát trong vòng lặp stream chỉ chèn thẻ `<audio autoplay>`, tốn 0ms xử lý.
+    Nạp sẵn 2 file giọng đọc tiếng Việt trong `assets/audio/` thành chuỗi Base64 khi khởi động app:
+      - `DANGER`: `assets/audio/danger_lane.mp3` (Cảnh báo lệch làn nguy hiểm).
+      - `WARNING`: `assets/audio/warning_obstacle.mp3` (Cảnh báo có vật cản / lệch nhẹ).
     """
-    warn_wav = generate_alarm_wav_bytes(level=1)
-    danger_wav = generate_alarm_wav_bytes(level=2)
+    danger_b64 = load_audio_base64(DANGER_AUDIO_PATH)
+    warning_b64 = load_audio_base64(WARNING_AUDIO_PATH)
     return {
-        "audio_warning_b64": base64.b64encode(warn_wav).decode("ascii"),
-        "audio_danger_b64": base64.b64encode(danger_wav).decode("ascii"),
+        "DANGER": danger_b64,
+        "WARNING": warning_b64,
+        "audio_danger_b64": danger_b64,
+        "audio_warning_b64": warning_b64,
     }
 
 
 def trigger_live_voice_alert(
     placeholder: Any,
-    voice_text: str,
-    alert_level: int,
-    nonce: int,
+    hud_status: str = "DANGER",
+    voice_text: str = "",
+    alert_level: int = 2,
+    nonce: int = 0,
 ) -> None:
     """
-    Chèn tức thời thẻ `<audio autoplay>` dùng chuỗi Base64 đã pre-cache sẵn (0ms, không gọi gTTS/mạng).
+    Phát giọng nói cảnh báo tiếng Việt bằng thẻ HTML5 `<audio autoplay>` qua `placeholder.markdown`:
+      - Gắn comment `<!-- {time.time()} -->` thay đổi theo thời gian thực để buộc Streamlit render lại thẻ `<audio>`.
+      - Không dùng `winsound.Beep`, `pygame`, `playsound` hay gọi `gTTS` trực tiếp khi chạy video.
     """
-    _ = voice_text
+    _ = (voice_text, nonce)
     audio_cache = get_precached_audio_b64()
-    b64_key = "audio_danger_b64" if alert_level >= 2 else "audio_warning_b64"
-    audio_b64 = audio_cache[b64_key]
-    placeholder.markdown(
-        f'<!-- audio-nonce-{nonce} --><audio autoplay src="data:audio/wav;base64,{audio_b64}" style="display:none;"></audio>',
-        unsafe_allow_html=True,
+    status_key = "DANGER" if (str(hud_status).upper() == "DANGER" or alert_level >= 2) else "WARNING"
+    b64_str = audio_cache.get(status_key, "")
+    if not b64_str:
+        return
+    ts_token = f"{time.time():.6f}"
+    html = (
+        f'<!-- {ts_token} -->'
+        f'<audio autoplay style="display:none;">'
+        f'<source src="data:audio/mp3;base64,{b64_str}" type="audio/mpeg">'
+        f'</audio>'
     )
+    placeholder.markdown(html, unsafe_allow_html=True)
 
 
 def play_vietnamese_voice_warning(
-    voice_text: str,
+    voice_text: str = "",
     alert_level: int = 2,
+    placeholder: Optional[Any] = None,
 ) -> None:
-    """Phát còi cảnh báo + giọng đọc tiếng Việt qua Web Speech API (cho chế độ chụp ảnh)."""
-    wav_bytes = generate_alarm_wav_bytes(level=alert_level)
-    st.audio(wav_bytes, format="audio/wav", autoplay=True)
-
-    safe_js_text = json.dumps(voice_text, ensure_ascii=False)
-    html_code = f"""
-    <script>
-    (function() {{
-        try {{
-            if ('speechSynthesis' in window) {{
-                window.speechSynthesis.cancel();
-                var utter = new SpeechSynthesisUtterance({safe_js_text});
-                utter.lang = 'vi-VN';
-                utter.rate = 1.05;
-                utter.pitch = 1.0;
-                var voices = window.speechSynthesis.getVoices();
-                for (var i = 0; i < voices.length; i++) {{
-                    if (voices[i].lang && voices[i].lang.toLowerCase().indexOf('vi') !== -1) {{
-                        utter.voice = voices[i];
-                        break;
-                    }}
-                }}
-                window.speechSynthesis.speak(utter);
-            }}
-        }} catch (e) {{
-            console.warn('SpeechSynthesis error:', e);
-        }}
-    }})();
-    </script>
-    """
-    components.html(html_code, height=0, width=0)
+    """Phát giọng nói cảnh báo tiếng Việt từ file `.mp3` đã nạp sẵn (dùng cho chế độ ảnh tĩnh / điện thoại)."""
+    target = placeholder if placeholder is not None else st
+    status_key = "DANGER" if alert_level >= 2 else "WARNING"
+    trigger_live_voice_alert(
+        placeholder=target,
+        hud_status=status_key,
+        voice_text=voice_text,
+        alert_level=alert_level,
+    )
 
 
 def find_analysis_image(filename: str) -> Optional[str]:
@@ -474,22 +567,41 @@ def render_tab1_demo(system: LaneWarningSystem, config: Dict[str, Any]) -> None:
         return
 
     input_bgr = cv2.flip(selected_bgr, 1) if (simulate_vn and input_source == "Ảnh mẫu CamVid") else selected_bgr.copy()
+    t_infer0 = time.perf_counter()
     hud_bgr, analysis = system.process_frame(input_bgr, return_details=True)
+    infer_ms = (time.perf_counter() - t_infer0) * 1000.0
 
-    # Khung hình chính to, rõ nét
-    render_html_image(cv2.cvtColor(hud_bgr, cv2.COLOR_BGR2RGB))
-
-    # 2 Thẻ trạng thái lớn
     hud_status = str(analysis.get("hud_status", analysis["status"]))
     short_msg = str(analysis.get("hud_short_msg", "Xe đang giữ làn đường tốt"))
-    render_two_status_cards(
-        hud_status=hud_status,
-        short_msg=short_msg,
-        offset_meters=float(analysis.get("offset_meters", 0.0)),
-        direction=str(analysis["direction"]),
-        speed_kmh=int(analysis.get("speed_kmh", 60)),
-        timestamp_str=str(analysis.get("timestamp", "")),
+    st.markdown(
+        build_dynamic_island_html(
+            hud_status=hud_status,
+            short_msg=short_msg,
+            timestamp_str=str(analysis.get("timestamp", "")),
+            stream_label="Kiểm thử Ảnh tĩnh",
+        ),
+        unsafe_allow_html=True,
     )
+    render_html_image(cv2.cvtColor(hud_bgr, cv2.COLOR_BGR2RGB))
+    st.markdown(
+        build_carplay_telemetry_html(
+            hud_status=hud_status,
+            offset_meters=float(analysis.get("offset_meters", 0.0)),
+            direction=str(analysis["direction"]),
+            speed_kmh=int(analysis.get("speed_kmh", 60)),
+            lighting_mode=str(analysis.get("lighting_mode", "NORMAL")),
+            infer_ms=infer_ms,
+        ),
+        unsafe_allow_html=True,
+    )
+    voice_spot = st.empty()
+    if config.get("enable_voice", True) and bool(analysis.get("is_valid_road", True)):
+        if hud_status in ("DANGER", "WARNING"):
+            trigger_live_voice_alert(
+                placeholder=voice_spot,
+                hud_status=hud_status,
+                alert_level=2 if hud_status == "DANGER" else 1,
+            )
 
 
 TAB2_MODES = (
@@ -499,8 +611,19 @@ TAB2_MODES = (
 )
 
 
+def release_active_worker() -> None:
+    """Dừng sạch luồng AI Worker cũ nếu người dùng tải video mới hoặc quay lại cấu hình."""
+    old_worker = st.session_state.pop("_tab2_active_worker", None)
+    if old_worker is not None:
+        try:
+            old_worker.stop(timeout=0.5)
+        except Exception:
+            pass
+
+
 def release_active_capture() -> None:
-    """Giải phóng an toàn handle OpenCV VideoCapture cũ nếu người dùng chuyển chế độ/tab."""
+    """Giải phóng an toàn handle OpenCV VideoCapture và AI Worker cũ khi chuyển chế độ/tab."""
+    release_active_worker()
     old_cap = st.session_state.pop("_tab2_active_cap", None)
     if old_cap is not None:
         try:
@@ -566,29 +689,31 @@ def _maybe_trigger_stream_voice(
     hud_status: str,
     last_voice_ts: float,
     last_voice_status: str,
-    nonce: int,
+    nonce: int = 0,
+    direction: str = "GIỮA",
+    is_valid_road: bool = True,
 ) -> Tuple[float, str]:
-    """Quản lý cooldown (5 giây) phát cảnh báo tiếng Việt khi đang stream trực tiếp."""
-    if not enable_voice or hud_status == "SAFE":
-        return last_voice_ts, hud_status
+    """
+    Quản lý giãn cách thời gian (`ALERT_COOLDOWN = 4.5` giây) phát giọng nói cảnh báo tiếng Việt:
+      - Chỉ phát khi người dùng bật `"Bật giọng nói cảnh báo tiếng Việt"` (`enable_voice=True`).
+      - `DANGER` -> phát `assets/audio/danger_lane.mp3`.
+      - `WARNING` -> phát `assets/audio/warning_obstacle.mp3`.
+      - Khi `is_valid_road == False` hoặc `hud_status in ("SAFE", "NO_ROAD")`, ngắt ngay âm thanh.
+    """
+    _ = direction
+    if (not enable_voice) or (not is_valid_road) or (hud_status in ("SAFE", "NO_ROAD")):
+        if last_voice_status in ("WARNING", "DANGER"):
+            voice_placeholder.empty()
+        return last_voice_ts, ("NO_ROAD" if not is_valid_road else hud_status)
 
     now_mono = time.monotonic()
-    escalated = (hud_status == "DANGER") and (last_voice_status != "DANGER") and ((now_mono - last_voice_ts) >= 1.5)
-    if (now_mono - last_voice_ts) >= 5.0 or escalated:
-        if hud_status == "DANGER":
-            trigger_live_voice_alert(
-                placeholder=voice_placeholder,
-                voice_text="Cảnh báo nguy hiểm! Xe đang đè vạch kẻ đường!",
-                alert_level=2,
-                nonce=nonce,
-            )
-        else:
-            trigger_live_voice_alert(
-                placeholder=voice_placeholder,
-                voice_text="Chú ý! Phát hiện lệch làn hoặc có vật cản phía trước!",
-                alert_level=1,
-                nonce=nonce,
-            )
+    if (now_mono - last_voice_ts) >= ALERT_COOLDOWN:
+        trigger_live_voice_alert(
+            placeholder=voice_placeholder,
+            hud_status=hud_status,
+            alert_level=2 if hud_status == "DANGER" else 1,
+            nonce=nonce,
+        )
         return now_mono, hud_status
     return last_voice_ts, last_voice_status
 
@@ -644,7 +769,10 @@ class AsyncLaneAIWorker:
                 self.shared_state["error"],
             )
 
-    def stop(self, timeout: float = 0.3) -> None:
+    def is_alive(self) -> bool:
+        return bool(self._thread.is_alive())
+
+    def stop(self, timeout: float = 0.5) -> None:
         self._stop_event.set()
         self._new_frame_event.set()
         if self._thread.is_alive():
@@ -652,46 +780,60 @@ class AsyncLaneAIWorker:
 
     def _ai_worker(self) -> None:
         try:
-            torch.set_num_threads(4)
-        except RuntimeError:
-            pass
+            self.system.model.eval()
+            if self.system.device.type == "cpu":
+                try:
+                    torch.set_num_threads(max(2, os.cpu_count() or 4))
+                except RuntimeError:
+                    pass
 
-        while not self._stop_event.is_set():
-            if not self._new_frame_event.wait(timeout=0.25):
-                continue
-            self._new_frame_event.clear()
+            while not self._stop_event.is_set():
+                if not self._new_frame_event.wait(timeout=0.25):
+                    continue
+                self._new_frame_event.clear()
 
-            with self._lock:
-                frame_bgr = self.shared_state["latest_frame"]
-                frame_id = self.shared_state["latest_frame_id"]
-                self.shared_state["latest_frame"] = None
-            if frame_bgr is None or self._stop_event.is_set():
-                continue
-
-            t_start = time.perf_counter()
-            try:
-                lane_state = self.system.compute_lane_state(
-                    frame_bgr,
-                    fast_video_mode=self.fast_video_mode,
-                )
-            except Exception as exc:  # Không để lỗi AI làm sập luồng giao diện
                 with self._lock:
-                    self.shared_state["error"] = repr(exc)
-                continue
+                    frame_bgr = self.shared_state["latest_frame"]
+                    frame_id = self.shared_state["latest_frame_id"]
+                    self.shared_state["latest_frame"] = None
+                if frame_bgr is None or self._stop_event.is_set():
+                    continue
 
+                t_start = time.perf_counter()
+                try:
+                    with torch.inference_mode():
+                        lane_state = self.system.compute_lane_state(
+                            frame_bgr,
+                            fast_video_mode=self.fast_video_mode,
+                        )
+                except Exception as exc:  # Không để lỗi AI làm sập luồng giao diện nhưng luôn in traceback ra Terminal
+                    print(f"[AI-WORKER ERROR] frame_id={frame_id}: {exc!r}", flush=True)
+                    traceback.print_exc()
+                    with self._lock:
+                        self.shared_state["error"] = repr(exc)
+                    continue
+
+                with self._lock:
+                    self.shared_state["latest_result"] = lane_state
+                    self.shared_state["result_frame_id"] = frame_id
+                    self.shared_state["infer_ms"] = (time.perf_counter() - t_start) * 1000.0
+                    self.shared_state["infer_count"] += 1
+                    self.shared_state["error"] = None
+
+                # Nhường CPU ngắn giữa các lần inference để luồng UI & WebSocket luôn mượt
+                time.sleep(0.02)
+        except Exception as fatal_exc:
+            print(f"[AI-WORKER FATAL] Luồng AI dừng đột ngột: {fatal_exc!r}", flush=True)
+            traceback.print_exc()
             with self._lock:
-                self.shared_state["latest_result"] = lane_state
-                self.shared_state["result_frame_id"] = frame_id
-                self.shared_state["infer_ms"] = (time.perf_counter() - t_start) * 1000.0
-                self.shared_state["infer_count"] += 1
-                self.shared_state["error"] = None
+                self.shared_state["error"] = repr(fatal_exc)
 
 
 def _show_stream_frame(video_spot: Any, hud_bgr: np.ndarray) -> None:
-    """Hiển thị khung hình stream: mặc định `st.image` trực tiếp (nhẹ hơn chuỗi Base64 HTML)."""
+    """Hiển thị khung hình stream giữ nguyên tỷ lệ gốc (không kéo giãn ngang video dọc 9:16)."""
     if USE_NATIVE_ST_IMAGE:
         hud_rgb = cv2.cvtColor(hud_bgr, cv2.COLOR_BGR2RGB)
-        video_spot.image(hud_rgb, channels="RGB", width="stretch", output_format="JPEG")
+        video_spot.image(hud_rgb, channels="RGB", width="content", output_format="JPEG")
     else:
         video_spot.markdown(build_fast_stream_frame_html(hud_bgr), unsafe_allow_html=True)
 
@@ -706,6 +848,7 @@ def _run_async_adas_stream(
     voice_spot: Any,
     target_period: float,
     snapshot_key: str,
+    island_spot: Optional[Any] = None,
 ) -> None:
     """
     Vòng lặp giao diện chính (Main UI Video Loop) dùng chung cho LIVE CAMERA và VIDEO HÀNH TRÌNH:
@@ -719,7 +862,9 @@ def _run_async_adas_stream(
     system.reset_telemetry()
     max_test_frames = st.session_state.get("_test_max_stream_frames")
 
+    release_active_worker()
     worker = AsyncLaneAIWorker(system, fast_video_mode=True).start()
+    st.session_state["_tab2_active_worker"] = worker
 
     frame_idx = 0
     last_level_sig: Optional[Tuple[Any, ...]] = None
@@ -737,12 +882,13 @@ def _run_async_adas_stream(
             if frame_bgr is None:
                 break
 
-            # 1. Thu nhỏ ngay về 640x360 (không xử lý / không gửi ảnh Full HD qua Streamlit)
-            if (frame_bgr.shape[1], frame_bgr.shape[0]) != STREAM_TARGET_SIZE:
-                frame_bgr = cv2.resize(frame_bgr, STREAM_TARGET_SIZE, interpolation=cv2.INTER_LINEAR)
+            # 1. Thu nhỏ frame theo đúng tỷ lệ gốc `orig_w / orig_h` (cố định `target_h = 480`)
+            frame_bgr = resize_preserve_aspect(frame_bgr, target_h=STREAM_TARGET_HEIGHT)
 
-            # 2. Gửi frame mới nhất cho luồng AI và lấy kết quả mới nhất đang có (không chờ)
-            worker.submit_frame(frame_bgr.copy(), frame_idx)
+            # 2. Áp dụng Frame Skipping (chỉ gửi frame cho luồng AI mỗi AI_FRAME_SKIP frame)
+            # Các frame xen giữa tái sử dụng mask & kết quả cảnh báo gần nhất để vẽ đè tức thời
+            if frame_idx == 0 or frame_idx % AI_FRAME_SKIP == 0:
+                worker.submit_frame(frame_bgr.copy(), frame_idx)
             lane_state, infer_ms, infer_count, ai_error = worker.get_latest_result()
 
             # 3. Vẽ HUD nhanh bằng kết quả AI gần nhất
@@ -764,22 +910,35 @@ def _run_async_adas_stream(
             fps_ema = inst_fps if fps_ema is None else (0.85 * fps_ema + 0.15 * inst_fps)
             t_prev_frame = now_t
 
-            # 4. Cập nhật bảng đồng hồ mỗi 6 frames hoặc khi đổi mức cảnh báo
+            # 4. Cập nhật thanh Dynamic Island & cụm đồng hồ CarPlay mỗi 6 frames hoặc khi đổi mức cảnh báo
             if analysis is not None:
                 hud_status = str(analysis.get("hud_status", analysis["status"]))
                 level_sig = (int(analysis.get("level", 0)), hud_status)
                 if frame_idx % TELEMETRY_REFRESH_EVERY == 0 or level_sig != last_level_sig:
-                    stream_lbl = f"{source_label} • {fps_ema:.0f} FPS • AI {infer_ms / 1000.0:.1f}s"
-                    last_cards_html = build_two_status_cards_html(
+                    short_msg = str(analysis.get("hud_short_msg", "Xe đang giữ làn đường tốt"))
+                    ts_str = str(analysis.get("timestamp", ""))
+                    light_mode = str(analysis.get("lighting_mode", "NORMAL"))
+                    island_html = build_dynamic_island_html(
                         hud_status=hud_status,
-                        short_msg=str(analysis.get("hud_short_msg", "Xe đang giữ làn đường tốt")),
+                        short_msg=short_msg,
+                        timestamp_str=ts_str,
+                        stream_label=source_label,
+                    )
+                    carplay_html = build_carplay_telemetry_html(
+                        hud_status=hud_status,
                         offset_meters=float(analysis.get("offset_meters", 0.0)),
                         direction=str(analysis["direction"]),
                         speed_kmh=int(analysis.get("speed_kmh", 60)),
-                        timestamp_str=str(analysis.get("timestamp", "")),
-                        stream_label=stream_lbl,
+                        lighting_mode=light_mode,
+                        infer_ms=infer_ms,
+                        fps_val=float(fps_ema or 0.0),
                     )
-                    telemetry_spot.markdown(last_cards_html, unsafe_allow_html=True)
+                    if island_spot is not None:
+                        island_spot.markdown(island_html, unsafe_allow_html=True)
+                        telemetry_spot.markdown(carplay_html, unsafe_allow_html=True)
+                    else:
+                        telemetry_spot.markdown(island_html + carplay_html, unsafe_allow_html=True)
+                    last_cards_html = island_html + carplay_html
                     last_level_sig = level_sig
 
                 last_voice_ts, last_voice_status = _maybe_trigger_stream_voice(
@@ -789,14 +948,54 @@ def _run_async_adas_stream(
                     last_voice_ts=last_voice_ts,
                     last_voice_status=last_voice_status,
                     nonce=frame_idx,
+                    direction=str(analysis.get("direction", "GIỮA")),
+                    is_valid_road=bool(analysis.get("is_valid_road", True)),
                 )
-            elif frame_idx % TELEMETRY_REFRESH_EVERY == 0:
+            elif frame_idx == 0 or frame_idx % TELEMETRY_REFRESH_EVERY == 0:
                 if ai_error:
                     telemetry_spot.error(f"Luồng AI gặp lỗi: {ai_error}")
                 else:
-                    telemetry_spot.info(
-                        f"⏳ Video đang phát, U-Net đang khởi động ở luồng nền "
-                        f"({fps_ema:.0f} FPS • {source_label})..."
+                    wait_island = build_dynamic_island_html(
+                        hud_status="NO_ROAD",
+                        short_msg=f"Khởi động U-Net nền ({fps_ema:.0f} FPS)...",
+                        stream_label=source_label,
+                    )
+                    wait_carplay = build_carplay_telemetry_html(
+                        hud_status="NO_ROAD",
+                        offset_meters=0.0,
+                        direction="GIỮA",
+                        speed_kmh=0,
+                        lighting_mode="NORMAL",
+                        infer_ms=0.0,
+                        fps_val=float(fps_ema or 0.0),
+                    )
+                    if island_spot is not None:
+                        island_spot.markdown(wait_island, unsafe_allow_html=True)
+                        telemetry_spot.markdown(wait_carplay, unsafe_allow_html=True)
+                    else:
+                        telemetry_spot.markdown(wait_island + wait_carplay, unsafe_allow_html=True)
+
+            if ENABLE_STREAM_DIAG_LOG and (frame_idx % 30 == 0):
+                if lane_state is not None and lane_state.get("mask") is not None:
+                    m_diag = lane_state["mask"]
+                    raw_r = float(lane_state.get("raw_road_pct", 0.0))
+                    raw_l = float(lane_state.get("raw_lane_pct", 0.0))
+                    cln_r = float(lane_state.get("clean_road_pct", 0.0))
+                    cln_l = float(lane_state.get("clean_lane_pct", 0.0))
+                    an_diag = lane_state.get("analysis") or {}
+                    print(
+                        f"[ADAS-DIAG f={frame_idx}] worker_alive={worker.is_alive()} infer_cnt={infer_count} "
+                        f"infer_ms={infer_ms:.0f} mask={m_diag.shape} "
+                        f"raw(R={raw_r:.1f}%,L={raw_l:.1f}%) clean(R={cln_r:.1f}%,L={cln_l:.1f}%) "
+                        f"status={an_diag.get('hud_status')} valid={an_diag.get('is_valid_road')} "
+                        f"reject={lane_state.get('reject_reason')} light={an_diag.get('lighting_mode')} err={ai_error}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[ADAS-DIAG f={frame_idx}] worker_alive={worker.is_alive()} infer_cnt={infer_count} "
+                        f"mask=None status=WAITING err={ai_error}",
+                        flush=True,
                     )
 
             frame_idx += 1
@@ -808,6 +1007,8 @@ def _run_async_adas_stream(
                 time.sleep(target_period - elapsed)
     finally:
         worker.stop()
+        if st.session_state.get("_tab2_active_worker") is worker:
+            st.session_state.pop("_tab2_active_worker", None)
         if last_hud_bgr is not None:
             st.session_state[snapshot_key] = {
                 "source": source_label,
@@ -826,43 +1027,24 @@ def _show_paused_snapshot(video_spot: Any, telemetry_spot: Any, snapshot_key: st
     return True
 
 
-def _render_tab2_live_camera(system: LaneWarningSystem, config: Dict[str, Any]) -> None:
-    """Chế độ 1: LIVE CAMERA (luồng AI chạy ngầm + vẽ HUD tức thì ở luồng giao diện)."""
-    ctrl_c1, ctrl_c2 = st.columns([1.4, 1.6])
-    with ctrl_c1:
-        cam_idx = st.selectbox(
-            "Chọn cổng Camera",
-            options=[0, 1],
-            index=0,
-            format_func=lambda idx: f"Camera {idx} ({'Webcam chính' if idx == 0 else 'Camera USB / Phụ'})",
-            key="tab2_cam_index",
-        )
-    with ctrl_c2:
-        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-        live_running = st.toggle(
-            "🔴 Đang phát Live Camera (Zero-latency HUD)",
-            value=True,
-            key="tab2_live_running",
-        )
-
-    video_spot = st.empty()
-    telemetry_spot = st.empty()
-    voice_spot = st.empty()
+def _stream_live_camera(
+    system: LaneWarningSystem,
+    config: Dict[str, Any],
+    cam_idx: int,
+    video_spot: Any,
+    telemetry_spot: Any,
+    voice_spot: Any,
+    island_spot: Optional[Any] = None,
+) -> None:
+    """Chạy luồng Live Camera với AsyncLaneAIWorker."""
     source_label = f"LIVE Camera {cam_idx}"
     snapshot_key = "_tab2_last_live_snapshot"
-
-    if not live_running:
-        release_active_capture()
-        if not _show_paused_snapshot(video_spot, telemetry_spot, snapshot_key, source_label):
-            video_spot.info("Live Camera đang tạm dừng. Bật công tắc phía trên để tiếp tục quay trực tiếp.")
-        return
-
     cap = open_live_camera(cam_idx)
     if not cap.isOpened():
         release_active_capture()
         video_spot.warning(
             f"Không thể mở Camera {cam_idx} từ thiết bị máy chủ. "
-            "Hãy thử chọn cổng Camera khác hoặc chuyển sang chế độ **📱 CAMERA ĐIỆN THOẠI** / **🎬 VIDEO HÀNH TRÌNH**."
+            "Hãy bấm ‹ Cấu hình để chọn cổng Camera khác hoặc chuyển sang Video / Ảnh tĩnh."
         )
         return
 
@@ -884,8 +1066,9 @@ def _render_tab2_live_camera(system: LaneWarningSystem, config: Dict[str, Any]) 
             video_spot=video_spot,
             telemetry_spot=telemetry_spot,
             voice_spot=voice_spot,
-            target_period=1.0 / 30.0,
+            target_period=1.0 / 20.0,
             snapshot_key=snapshot_key,
+            island_spot=island_spot,
         )
     finally:
         try:
@@ -896,18 +1079,69 @@ def _render_tab2_live_camera(system: LaneWarningSystem, config: Dict[str, Any]) 
             st.session_state.pop("_tab2_active_cap", None)
 
 
+def _render_tab2_live_camera(system: LaneWarningSystem, config: Dict[str, Any]) -> None:
+    """Chế độ 1: LIVE CAMERA (khi bật chạy sẽ chuyển sang chế độ Toàn màn hình HUD Ô tô)."""
+    ctrl_c1, ctrl_c2 = st.columns([1.4, 1.6])
+    with ctrl_c1:
+        cam_idx = st.selectbox(
+            "Chọn cổng Camera",
+            options=[0, 1],
+            index=0,
+            format_func=lambda idx: f"Camera {idx} ({'Webcam chính' if idx == 0 else 'Camera USB / Phụ'})",
+            key="tab2_cam_index",
+        )
+    with ctrl_c2:
+        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+        live_running = st.toggle(
+            "🔴 Bật Live Camera (Toàn màn hình HUD)",
+            value=False,
+            key="tab2_live_running",
+        )
+
+    video_spot = st.empty()
+    telemetry_spot = st.empty()
+    source_label = f"LIVE Camera {cam_idx}"
+    snapshot_key = "_tab2_last_live_snapshot"
+
+    if not live_running:
+        release_active_capture()
+        if not _show_paused_snapshot(video_spot, telemetry_spot, snapshot_key, source_label):
+            video_spot.info("Live Camera đang sẵn sàng. Bật công tắc phía trên để mở chế độ Toàn màn hình HUD Ô tô.")
+        return
+
+    # Kiểm tra camera mở được trước khi chuyển sang chế độ Full-screen
+    probe_cap = open_live_camera(cam_idx)
+    if not probe_cap.isOpened():
+        release_active_capture()
+        video_spot.warning(
+            f"Không thể mở Camera {cam_idx} từ thiết bị máy chủ. "
+            "Hãy thử chọn cổng Camera khác hoặc chuyển sang chế độ **📱 CAMERA ĐIỆN THOẠI** / **🎬 VIDEO HÀNH TRÌNH**."
+        )
+        return
+    try:
+        probe_cap.release()
+    except Exception:
+        pass
+    st.session_state.pop("_tab2_active_cap", None)
+
+    st.session_state["_fullscreen_mode"] = "live"
+    st.session_state["_fullscreen_cam_idx"] = int(cam_idx)
+    st.session_state["is_fullscreen"] = True
+    st.rerun()
+
+
 def process_phone_camera_bytes(
     system: LaneWarningSystem,
     raw_bytes: bytes,
     traffic_mode: str,
 ) -> Optional[Tuple[np.ndarray, Dict[str, Any]]]:
-    """Giải mã ảnh chụp từ `st.camera_input` trên điện thoại (resize <= 640x360) và phân tích tức thời."""
+    """Giải mã ảnh chụp từ `st.camera_input` trên điện thoại (giữ nguyên tỷ lệ gốc) và phân tích tức thời."""
     img_arr = np.frombuffer(raw_bytes, dtype=np.uint8)
     frame_bgr = cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
     if frame_bgr is None:
         return None
-    if frame_bgr.shape[1] > STREAM_TARGET_SIZE[0] or frame_bgr.shape[0] > STREAM_TARGET_SIZE[1]:
-        frame_bgr = cv2.resize(frame_bgr, STREAM_TARGET_SIZE, interpolation=cv2.INTER_LINEAR)
+    if frame_bgr.shape[0] > STREAM_TARGET_HEIGHT:
+        frame_bgr = resize_preserve_aspect(frame_bgr, target_h=STREAM_TARGET_HEIGHT)
     system.traffic_mode = traffic_mode
     return system.process_frame(frame_bgr, return_details=True)
 
@@ -964,49 +1198,21 @@ def _render_tab2_phone_camera(system: LaneWarningSystem, config: Dict[str, Any])
             )
 
 
-def _render_tab2_video_stream(system: LaneWarningSystem, config: Dict[str, Any]) -> None:
-    """
-    Chế độ 3: VIDEO HÀNH TRÌNH (kiến trúc đa luồng bất đồng bộ):
-      - Luồng giao diện đọc video theo đồng hồ thực (tự bỏ frame khi chậm để luôn phát đúng tốc độ 1x),
-        resize 640x360 và vẽ HUD từ kết quả AI mới nhất.
-      - Luồng AI chạy ngầm suy luận U-Net trên tensor 256x320 (`fast_video_mode=True`).
-      - Hết video tự động tua về đầu và phát lặp liên tục.
-    """
-    release_active_capture()
-
-    up_c, play_c = st.columns([3.2, 1.1])
-    with up_c:
-        uploaded_video = st.file_uploader(
-            "Chọn video camera hành trình (.mp4, .avi, .mov, .mkv) — chạy AI ngay lập tức",
-            type=["mp4", "avi", "mov", "mkv"],
-            key="tab2_video_uploader",
-        )
-    with play_c:
-        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-        video_playing = st.toggle(
-            "▶️ Phát trực tiếp",
-            value=True,
-            key="tab2_video_playing",
-        )
-
-    video_rel_path, video_label = resolve_stream_video_path(uploaded_video)
-    if video_rel_path is None:
-        st.warning("Chưa tìm thấy video mẫu `cam_oto.mp4`. Hãy tải video từ máy tính để bắt đầu.")
-        return
-
-    video_spot = st.empty()
-    telemetry_spot = st.empty()
-    voice_spot = st.empty()
+def _stream_video_file(
+    system: LaneWarningSystem,
+    config: Dict[str, Any],
+    video_rel_path: str,
+    video_label: str,
+    video_spot: Any,
+    telemetry_spot: Any,
+    voice_spot: Any,
+    island_spot: Optional[Any] = None,
+) -> None:
+    """Phát video hành trình với AsyncLaneAIWorker (đọc đồng bộ thời gian thực & tự tua lặp)."""
     snapshot_key = "_tab2_last_video_snapshot"
-
-    if not video_playing:
-        if not _show_paused_snapshot(video_spot, telemetry_spot, snapshot_key, video_label):
-            video_spot.info("Video đang tạm dừng. Bật **▶️ Phát trực tiếp** để tiếp tục.")
-        return
-
     cap = cv2.VideoCapture(video_rel_path)
     if not cap.isOpened():
-        st.error(f"Không thể mở file video `{video_label}` bằng OpenCV.")
+        video_spot.error(f"Không thể mở file video `{video_label}` bằng OpenCV.")
         return
     st.session_state["_tab2_active_cap"] = cap
 
@@ -1062,8 +1268,9 @@ def _render_tab2_video_stream(system: LaneWarningSystem, config: Dict[str, Any])
             video_spot=video_spot,
             telemetry_spot=telemetry_spot,
             voice_spot=voice_spot,
-            target_period=1.0 / min(video_fps, 30.0),
+            target_period=1.0 / min(video_fps, 20.0),
             snapshot_key=snapshot_key,
+            island_spot=island_spot,
         )
     finally:
         try:
@@ -1071,6 +1278,53 @@ def _render_tab2_video_stream(system: LaneWarningSystem, config: Dict[str, Any])
         except Exception:
             pass
         st.session_state.pop("_tab2_active_cap", None)
+
+
+def _render_tab2_video_stream(system: LaneWarningSystem, config: Dict[str, Any]) -> None:
+    """
+    Chế độ 3: VIDEO HÀNH TRÌNH:
+      - Chọn file video (.mp4, .avi, .mov, .mkv) và bật toggle "▶️ Phát trực tiếp"
+        để tự động chuyển sang Chế độ Màn hình HUD Ô tô toàn màn hình.
+    """
+    release_active_capture()
+
+    up_c, play_c = st.columns([3.2, 1.1])
+    with up_c:
+        uploaded_video = st.file_uploader(
+            "Chọn video camera hành trình (.mp4, .avi, .mov, .mkv) — chạy AI ngay lập tức",
+            type=["mp4", "avi", "mov", "mkv"],
+            key="tab2_video_uploader",
+        )
+    with play_c:
+        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+        video_playing = st.toggle(
+            "▶️ Phát trực tiếp",
+            value=False,
+            key="tab2_video_playing",
+        )
+
+    video_rel_path, video_label = resolve_stream_video_path(uploaded_video)
+    if video_rel_path is None:
+        st.warning("Chưa tìm thấy video mẫu `cam_oto.mp4`. Hãy tải video từ máy tính để bắt đầu.")
+        return
+
+    video_spot = st.empty()
+    telemetry_spot = st.empty()
+    snapshot_key = "_tab2_last_video_snapshot"
+
+    if not video_playing:
+        if not _show_paused_snapshot(video_spot, telemetry_spot, snapshot_key, video_label):
+            video_spot.info(
+                f"Video **{video_label}** đã sẵn sàng. Bật **▶️ Phát trực tiếp** để mở chế độ Toàn màn hình HUD Ô tô."
+            )
+        return
+
+    # Lưu thông tin video vào session_state trước khi ẩn file_uploader ở chế độ Full-screen
+    st.session_state["_fullscreen_mode"] = "video"
+    st.session_state["_fullscreen_video_path"] = video_rel_path
+    st.session_state["_fullscreen_video_label"] = video_label
+    st.session_state["is_fullscreen"] = True
+    st.rerun()
 
 
 def render_tab2_video(system: LaneWarningSystem, config: Dict[str, Any]) -> None:
@@ -1098,33 +1352,46 @@ def render_tab2_video(system: LaneWarningSystem, config: Dict[str, Any]) -> None
 
 def render_tab3_report() -> None:
     """
-    Tab 3 - Kết quả Mô hình (Minimalist):
-      - 4 thẻ chỉ số chính trên 1 hàng (`Pixel Accuracy`, `Mean IoU`, `Road IoU`, `Lane IoU`).
+    Chẩn đoán AI & Kết quả Mô hình U-Net chuẩn Apple CarPlay:
+      - Thanh Dynamic Island trạng thái mô hình + 4 thẻ kính mờ bo góc 16px (`Pixel Accuracy`, `Mean IoU`, `Road IoU`, `Lane IoU`)
+        với `font-variant-numeric: tabular-nums`.
       - Bên dưới dùng `st.expander` thu gọn cho Biểu đồ huấn luyện và Phân tích lỗi Top 5.
     """
-    cards_html = """
-    <div style="display: grid; grid-template-columns: repeat(4, minmax(150px, 1fr)); gap: 14px; margin: 10px 0 22px 0;">
-        <div style="background: #111827; border: 1.5px solid #38bdf8; border-top: 4px solid #38bdf8; border-radius: 14px; padding: 18px 16px; text-align: center;">
-            <div style="font-size: 0.85rem; color: #cbd5e1; font-weight: 600;">Pixel Accuracy</div>
-            <div style="font-size: 2.0rem; font-weight: 800; color: #38bdf8; margin-top: 6px;">96.75%</div>
-        </div>
-        <div style="background: #111827; border: 1.5px solid #00e676; border-top: 4px solid #00e676; border-radius: 14px; padding: 18px 16px; text-align: center;">
-            <div style="font-size: 0.85rem; color: #cbd5e1; font-weight: 600;">Mean IoU</div>
-            <div style="font-size: 2.0rem; font-weight: 800; color: #00e676; margin-top: 6px;">80.92%</div>
-        </div>
-        <div style="background: #111827; border: 1.5px solid #ffd54f; border-top: 4px solid #ffd54f; border-radius: 14px; padding: 18px 16px; text-align: center;">
-            <div style="font-size: 0.85rem; color: #cbd5e1; font-weight: 600;">Road IoU</div>
-            <div style="font-size: 2.0rem; font-weight: 800; color: #ffd54f; margin-top: 6px;">89.48%</div>
-        </div>
-        <div style="background: #111827; border: 1.5px solid #ff8a65; border-top: 4px solid #ff8a65; border-radius: 14px; padding: 18px 16px; text-align: center;">
-            <div style="font-size: 0.85rem; color: #cbd5e1; font-weight: 600;">Lane IoU</div>
-            <div style="font-size: 2.0rem; font-weight: 800; color: #ff8a65; margin-top: 6px;">56.29%</div>
-        </div>
-    </div>
-    """
+    st.markdown(
+        build_dynamic_island_html(
+            hud_status="SAFE",
+            short_msg="U-Net CamVid 3 lớp (Background · Road · Lane) — 20 Epochs",
+            stream_label="Chẩn đoán AI",
+        ),
+        unsafe_allow_html=True,
+    )
+    card_style = (
+        "background:rgba(28,28,32,0.72);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);"
+        "border:1px solid rgba(255,255,255,0.12);border-radius:16px;padding:16px 18px;text-align:center;"
+    )
+    cards_html = (
+        '<div style="display:grid;grid-template-columns:repeat(4,minmax(140px,1fr));gap:12px;margin:10px 0 18px 0;">'
+        f'<div style="{card_style}">'
+        '<div style="font-size:0.76rem;color:#98989D;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;">Pixel Accuracy</div>'
+        '<div class="tabular-num" style="font-size:1.85rem;font-weight:700;color:#64D2FF;margin-top:6px;font-variant-numeric:tabular-nums;">96.75%</div>'
+        '</div>'
+        f'<div style="{card_style}">'
+        '<div style="font-size:0.76rem;color:#98989D;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;">Mean IoU</div>'
+        '<div class="tabular-num" style="font-size:1.85rem;font-weight:700;color:#30D158;margin-top:6px;font-variant-numeric:tabular-nums;">80.92%</div>'
+        '</div>'
+        f'<div style="{card_style}">'
+        '<div style="font-size:0.76rem;color:#98989D;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;">Road IoU</div>'
+        '<div class="tabular-num" style="font-size:1.85rem;font-weight:700;color:#FFD60A;margin-top:6px;font-variant-numeric:tabular-nums;">89.48%</div>'
+        '</div>'
+        f'<div style="{card_style}">'
+        '<div style="font-size:0.76rem;color:#98989D;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;">Lane IoU</div>'
+        '<div class="tabular-num" style="font-size:1.85rem;font-weight:700;color:#FF9F0A;margin-top:6px;font-variant-numeric:tabular-nums;">56.29%</div>'
+        '</div>'
+        '</div>'
+    )
     st.markdown(cards_html, unsafe_allow_html=True)
 
-    with st.expander("📈 Biểu đồ Quá trình Huấn luyện (Train/Val Loss & IoU - 20 Epochs)", expanded=False):
+    with st.expander("📈 Biểu đồ Quá trình Huấn luyện (Train/Val Loss & IoU - 20 Epochs)", expanded=True):
         if os.path.isfile(TRAINING_CURVES_PATH):
             render_html_image(
                 TRAINING_CURVES_PATH,
@@ -1150,36 +1417,227 @@ def render_tab3_report() -> None:
                 st.info("Chưa tìm thấy `top5_worst_overview.png`.")
 
 
+SPOTLIGHT_SOURCES = (
+    "🎬 Video mẫu cam_oto.mp4",
+    "📂 Tải video lên",
+    "🔴 Live Camera (Webcam / USB)",
+    "📱 Camera Điện thoại (Mobile)",
+    "🖼️ Kiểm thử ảnh tĩnh",
+    "📊 Chẩn đoán AI",
+)
+
+
+def render_spotlight_launcher() -> Dict[str, Any]:
+    """
+    Màn hình cấu hình khởi động kiểu macOS Spotlight:
+      - Thẻ nổi bo góc lớn (`border-radius: 20px`, `max-width: 580px`) căn giữa màn hình.
+      - Chất liệu kính mờ (`rgba(28, 28, 32, 0.78)`, `backdrop-filter: blur(10px)`).
+      - Nút khởi chạy chính dạng viên thuốc màu xanh Apple (`#0A84FF`).
+    """
+    release_active_capture()
+    inject_apple_carplay_css(is_spotlight=True)
+
+    with st.container(border=True):
+        header_html = (
+            '<div style="text-align:center;padding:2px 0 14px 0;border-bottom:1px solid rgba(255,255,255,0.10);margin-bottom:14px;">'
+            '<div style="display:inline-flex;align-items:center;gap:8px;padding:4px 12px;border-radius:999px;background:rgba(10,132,255,0.16);border:1px solid rgba(10,132,255,0.35);color:#64D2FF;font-size:0.76rem;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;"> Apple CarPlay · ADAS HUD</div>'
+            '<div style="font-size:1.55rem;font-weight:700;color:#F5F5F7;margin-top:8px;letter-spacing:-0.01em;">VN-ADAS Spotlight</div>'
+            '<div style="font-size:0.86rem;color:#98989D;margin-top:4px;">Phân đoạn Làn đường U-Net & Cảnh báo Chệch làn Thời gian thực</div>'
+            '</div>'
+        )
+        st.markdown(header_html, unsafe_allow_html=True)
+
+        prev_traffic = st.session_state.get("_cfg_traffic_mode", "VN")
+        mode_choice = st.radio(
+            "Chế độ giao thông",
+            options=["Việt Nam - Đi bên phải", "UK - Đi bên trái"],
+            index=0 if prev_traffic == "VN" else 1,
+            horizontal=True,
+            key="spotlight_traffic_radio",
+        )
+        traffic_mode = "VN" if mode_choice.startswith("Việt Nam") else "UK"
+
+        opt_c1, opt_c2 = st.columns(2)
+        with opt_c1:
+            simulate_vn = st.checkbox(
+                "Lật ngang ảnh mẫu CamVid",
+                value=bool(st.session_state.get("_cfg_simulate_vn", traffic_mode == "VN")),
+                key="spotlight_simulate_vn",
+            )
+        with opt_c2:
+            enable_voice = st.checkbox(
+                "Bật giọng nói cảnh báo tiếng Việt",
+                value=bool(st.session_state.get("_cfg_enable_voice", True)),
+                key="spotlight_enable_voice",
+            )
+
+        src_choice = st.selectbox(
+            "Chọn nguồn đầu vào",
+            options=list(SPOTLIGHT_SOURCES),
+            index=0,
+            key="spotlight_source_select",
+        )
+
+        uploaded_video: Any = None
+        cam_idx: int = 0
+        if src_choice == "📂 Tải video lên":
+            uploaded_video = st.file_uploader(
+                "Chọn file video hành trình (.mp4, .avi, .mov, .mkv)",
+                type=["mp4", "avi", "mov", "mkv"],
+                key="spotlight_video_uploader",
+            )
+        elif src_choice == "🔴 Live Camera (Webcam / USB)":
+            cam_idx = st.selectbox(
+                "Chọn cổng Camera",
+                options=[0, 1],
+                index=0,
+                format_func=lambda idx: f"Camera {idx} ({'Webcam chính' if idx == 0 else 'Camera USB / Phụ'})",
+                key="spotlight_cam_idx",
+            )
+
+        st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
+        launch_clicked = st.button(
+            "🚀 Khởi chạy Màn hình Giám sát CarPlay",
+            key="btn_spotlight_launch",
+            type="primary",
+            width="stretch",
+        )
+
+        if launch_clicked:
+            st.session_state["_cfg_traffic_mode"] = traffic_mode
+            st.session_state["_cfg_simulate_vn"] = simulate_vn
+            st.session_state["_cfg_enable_voice"] = enable_voice
+
+            if src_choice == "🎬 Video mẫu cam_oto.mp4":
+                v_path, v_lbl = resolve_stream_video_path(None)
+                st.session_state["_fullscreen_mode"] = "video"
+                st.session_state["_fullscreen_video_path"] = v_path
+                st.session_state["_fullscreen_video_label"] = v_lbl or "cam_oto.mp4"
+                st.session_state["is_fullscreen"] = True
+                st.rerun()
+            elif src_choice == "📂 Tải video lên":
+                if uploaded_video is None:
+                    st.warning("Vui lòng chọn file video để tải lên trước khi khởi chạy.")
+                else:
+                    v_path, v_lbl = resolve_stream_video_path(uploaded_video)
+                    st.session_state["_fullscreen_mode"] = "video"
+                    st.session_state["_fullscreen_video_path"] = v_path
+                    st.session_state["_fullscreen_video_label"] = v_lbl
+                    st.session_state["is_fullscreen"] = True
+                    st.rerun()
+            elif src_choice == "🔴 Live Camera (Webcam / USB)":
+                st.session_state["_fullscreen_mode"] = "live"
+                st.session_state["_fullscreen_cam_idx"] = int(cam_idx)
+                st.session_state["is_fullscreen"] = True
+                st.rerun()
+            elif src_choice == "📱 Camera Điện thoại (Mobile)":
+                st.session_state["_fullscreen_mode"] = "phone"
+                st.session_state["is_fullscreen"] = True
+                st.rerun()
+            elif src_choice == "🖼️ Kiểm thử ảnh tĩnh":
+                st.session_state["_fullscreen_mode"] = "image"
+                st.session_state["is_fullscreen"] = True
+                st.rerun()
+            elif src_choice == "📊 Chẩn đoán AI":
+                st.session_state["_fullscreen_mode"] = "report"
+                st.session_state["is_fullscreen"] = True
+                st.rerun()
+
+    return {
+        "traffic_mode": traffic_mode,
+        "simulate_vn": simulate_vn,
+        "enable_voice": enable_voice,
+    }
+
+
+def _render_fullscreen_hud_view(system: LaneWarningSystem, config: Dict[str, Any]) -> None:
+    """
+    Màn hình giám sát hành trình chuẩn Apple CarPlay + Dynamic Island:
+      - Góc trên trái: nút kính mờ nhỏ gọn `"‹ Cấu hình"` quay về màn hình Spotlight.
+      - Phía trên khung hình: thanh trạng thái Dynamic Island + Siri Glow (`SAFE` / `WARNING` / `DANGER` / `NO_ROAD`).
+      - Chính giữa: khung hình video bo góc `16px`, `max-height: 78vh`, `object-fit: contain`.
+      - Cạnh dưới: 4 thẻ kính mờ Apple CarPlay Telemetry (`Tốc độ`, `Độ lệch tâm làn`, `Chế độ ánh sáng`, `Độ trễ AI`).
+    """
+    inject_apple_carplay_css(is_spotlight=False)
+
+    fs_mode = st.session_state.get("_fullscreen_mode", "video")
+    top_c1, top_c2 = st.columns([1.35, 6.65])
+    with top_c1:
+        if st.button(
+            "‹ Cấu hình",
+            key="btn_exit_fullscreen_hud",
+            type="secondary",
+        ):
+            release_active_capture()
+            st.session_state["is_fullscreen"] = False
+            st.session_state["tab2_live_running"] = False
+            st.session_state["tab2_video_playing"] = False
+            st.rerun()
+    with top_c2:
+        island_spot = st.empty()
+
+    if fs_mode == "image":
+        render_tab1_demo(system, config)
+        return
+    if fs_mode == "report":
+        render_tab3_report()
+        return
+    if fs_mode == "phone":
+        _render_tab2_phone_camera(system, config)
+        return
+
+    video_spot = st.empty()
+    telemetry_spot = st.empty()
+    voice_spot = st.empty()
+
+    if fs_mode == "live":
+        cam_idx = int(st.session_state.get("_fullscreen_cam_idx", 0))
+        _stream_live_camera(
+            system=system,
+            config=config,
+            cam_idx=cam_idx,
+            video_spot=video_spot,
+            telemetry_spot=telemetry_spot,
+            voice_spot=voice_spot,
+            island_spot=island_spot,
+        )
+    else:
+        video_rel_path = st.session_state.get("_fullscreen_video_path")
+        video_label = str(st.session_state.get("_fullscreen_video_label", "cam_oto.mp4"))
+        if not video_rel_path or not os.path.isfile(video_rel_path):
+            video_rel_path, video_label = resolve_stream_video_path(None)
+        if not video_rel_path:
+            st.warning("Không tìm thấy nguồn video để phát. Vui lòng bấm ‹ Cấu hình để chọn lại file.")
+            return
+        _stream_video_file(
+            system=system,
+            config=config,
+            video_rel_path=video_rel_path,
+            video_label=video_label,
+            video_spot=video_spot,
+            telemetry_spot=telemetry_spot,
+            voice_spot=voice_spot,
+            island_spot=island_spot,
+        )
+
+
 def main() -> None:
-    st.title("🚗 Hệ thống Cảnh báo Chệch làn đường (U-Net)")
+    if "is_fullscreen" not in st.session_state:
+        st.session_state["is_fullscreen"] = False
 
-    config = render_sidebar()
     system = get_lane_warning_system(WEIGHTS_PATH)
+    get_precached_audio_b64()
 
-    tab1, tab2, tab3 = st.tabs(
-        [
-            "📷 Tab 1: Kiểm thử Ảnh",
-            "🎥 Tab 2: Camera Hành trình Thực tế",
-            "📊 Tab 3: Kết quả Mô hình",
-        ],
-        key="main_nav_tabs",
-        on_change="rerun",
-    )
+    if st.session_state.get("is_fullscreen", False):
+        config = {
+            "traffic_mode": st.session_state.get("_cfg_traffic_mode", "VN"),
+            "simulate_vn": bool(st.session_state.get("_cfg_simulate_vn", True)),
+            "enable_voice": bool(st.session_state.get("_cfg_enable_voice", True)),
+        }
+        _render_fullscreen_hud_view(system, config)
+        return
 
-    if not tab2.open:
-        release_active_capture()
-
-    with tab1:
-        if tab1.open:
-            render_tab1_demo(system, config)
-
-    with tab2:
-        if tab2.open:
-            render_tab2_video(system, config)
-
-    with tab3:
-        if tab3.open:
-            render_tab3_report()
+    render_spotlight_launcher()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,7 @@
-data/
-models/
-*.pth
+.venv/
 __pycache__/
+*.pyc
+data/
+temp_*.mp4
+.DS_Store
+weights/*.pth
