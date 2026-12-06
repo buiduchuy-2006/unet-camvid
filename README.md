@@ -49,9 +49,9 @@ camvid_lane_warning/
 
 🚀 Hướng dẫn Tải về, Cài đặt & Chạy Dự án
 1. Tải mã nguồn từ GitHub
-Bash
+```Bash
 git clone [https://github.com/buiduchuy-2006/unet-camvid.git](https://github.com/buiduchuy-2006/unet-camvid.git)
-cd unet-camvid
+cd unet-camvid```
 2. Tải tệp trọng số mô hình (best_unet_camvid.pth)
 Do tệp trọng số đã huấn luyện có dung lượng 355 MB (vượt giới hạn 100 MB của GitHub), vui lòng tải tệp theo đường dẫn sau trước khi chạy:
 
@@ -82,10 +82,10 @@ python src/train_eval.py --epochs 20 --batch_size 4 --lr 1e-4
 Phân tích lỗi & Xuất Confusion Matrix (Tuần 6):
 
 Bash
-'''
+
 python src/error_analysis.py --split val --top_k 5 --dpi 300
 Chạy Hệ thống Cảnh báo Chệch làn đường (Tuần 7):
-'''
+
 Bash
 # Mô phỏng góc nhìn Việt Nam (Lật ngang ảnh CamVid + Chế độ làn phải VN)
 python src/lane_warning.py --simulate_vn --traffic_mode VN --max_frames 20 --output_dir outputs/week7_vn_experiment
